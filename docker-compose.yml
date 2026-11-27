@@ -52,6 +52,8 @@ services:
       #- DOCKER_HOST=tcp://docker-socket-proxy:2375
       - SHUFFLE_APP_HOTLOAD_FOLDER=/shuffle-apps
       - SHUFFLE_FILE_LOCATION=/shuffle-files
+      - SHUFFLE_SESSION_IDLE_TIMEOUT=${SHUFFLE_SESSION_IDLE_TIMEOUT:-28800}
+      - SHUFFLE_SESSION_MAX_LIFETIME=${SHUFFLE_SESSION_MAX_LIFETIME}
     restart: unless-stopped
   orborus:
     image: ghcr.io/shuffle/shuffle-orborus:latest
