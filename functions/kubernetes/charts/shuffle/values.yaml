@@ -1071,6 +1071,11 @@ orborus:
     ##   - myRegistryKeySecretName
     ##
     pullSecrets: []
+  ## @param orborus.backendUrl URL Orborus uses to reach the backend. Defaults to shuffle.baseUrl, or the backend service if that is empty.
+  ## Set it to the backend service (e.g. http://<release>-shuffle-backend.<namespace>.svc.cluster.local:5001) when shuffle.baseUrl
+  ## is not reachable or not trusted from inside the cluster, e.g. behind an ingress with a private CA.
+  ##
+  backendUrl: ""
   ## @param orborus.replicaCount Number of orborus replicas to deploy
   ##
   replicaCount: 1

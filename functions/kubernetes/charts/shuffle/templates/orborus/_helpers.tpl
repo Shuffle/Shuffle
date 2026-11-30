@@ -86,7 +86,9 @@ IS_KUBERNETES: "true"
 ENVIRONMENT_NAME: "{{ default .Values.shuffle.org .Values.shuffle.environmentName }}"
 ORG_ID: "{{ .Values.shuffle.org }}"
 TZ: "{{ .Values.shuffle.timezone }}"
-{{- if .Values.shuffle.baseUrl }}
+{{- if .Values.orborus.backendUrl }}
+BASE_URL: {{ .Values.orborus.backendUrl | quote }}
+{{- else if .Values.shuffle.baseUrl }}
 BASE_URL: "{{ .Values.shuffle.baseUrl }}"
 {{- else }}
 BASE_URL: {{ include "shuffle.backend.baseUrl" . | quote }}
