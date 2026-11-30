@@ -9,6 +9,18 @@ Return the common name for backend componentes
 Return the common labels for backend components
 The shuffle app builder requires the io.kompose.service=backend label to be set on the backend pod.
 */}}
+{{/*
+Secret with the S3 keys: the existing one, or the one the chart creates from
+storage.s3.accessKey/secretKey. Empty for ambient credentials.
+*/}}
+{{- define "shuffle.backend.s3Secret" -}}
+{{- if .Values.storage.s3.existingSecret -}}
+{{- .Values.storage.s3.existingSecret -}}
+{{- else if or .Values.storage.s3.accessKey .Values.storage.s3.secretKey -}}
+{{- printf "%s-s3" (include "shuffle.backend.name" .) -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "shuffle.backend.labels" -}}
 {{- include "common.labels.standard" . }}
 app.kubernetes.io/component: backend
@@ -91,6 +103,19 @@ RUNNING_MODE: kubernetes
 IS_KUBERNETES: "true"
 SHUFFLE_APP_HOTLOAD_FOLDER: /shuffle-apps
 SHUFFLE_FILE_LOCATION: /shuffle-files
+{{- if eq .Values.storage.type "s3" }}
+SHUFFLE_STORAGE_BACKEND: "s3"
+SHUFFLE_S3_ENDPOINT: {{ .Values.storage.s3.endpoint | quote }}
+SHUFFLE_S3_BUCKET: {{ .Values.storage.s3.bucket | quote }}
+{{- if .Values.storage.s3.prefix }}
+SHUFFLE_S3_PREFIX: {{ .Values.storage.s3.prefix | quote }}
+{{- end }}
+SHUFFLE_S3_REGION: {{ .Values.storage.s3.region | quote }}
+SHUFFLE_S3_USE_PATH_STYLE: {{ .Values.storage.s3.usePathStyle | quote }}
+{{- if .Values.storage.s3.insecure }}
+SHUFFLE_S3_INSECURE: "true"
+{{- end }}
+{{- end }}
 BACKEND_PORT: "{{ .Values.backend.containerPorts.http }}"
 {{- if .Values.shuffle.baseUrl }}
 BASE_URL: "{{ .Values.shuffle.baseUrl }}"
