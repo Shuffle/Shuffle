@@ -86,7 +86,11 @@ shuffle:
   ##
   org: Shuffle
 
-  ## @param shuffle.appRegistry The registry from / to which shuffle apps are pulled / pushed
+  ## @param shuffle.environmentName Hybrid execution environment name. Defaults to shuffle.org when empty.
+  ##
+  environmentName: ""
+
+  ## @param shuffle.appRegistry Registry host and optional repository prefix for Shuffle apps (e.g. REGION-docker.pkg.dev/PROJECT/REPOSITORY)
   ##
   appRegistry: "docker.io"
 
@@ -1067,6 +1071,11 @@ orborus:
     ##   - myRegistryKeySecretName
     ##
     pullSecrets: []
+  ## @param orborus.backendUrl URL Orborus uses to reach the backend. Defaults to shuffle.baseUrl, or the backend service if that is empty.
+  ## Set it to the backend service (e.g. http://<release>-shuffle-backend.<namespace>.svc.cluster.local:5001) when shuffle.baseUrl
+  ## is not reachable or not trusted from inside the cluster, e.g. behind an ingress with a private CA.
+  ##
+  backendUrl: ""
   ## @param orborus.replicaCount Number of orborus replicas to deploy
   ##
   replicaCount: 1
@@ -1482,6 +1491,24 @@ worker:
   ##
   containerPorts:
     http: 33333
+  ## Run a Pod-local Docker daemon so the hybrid worker can load Cloud image archives
+  ## and push them to shuffle.appRegistry. Requires privileged Pods and a Helm-managed worker.
+  ## @param worker.imageManager.enabled Enable the hybrid worker image manager
+  ## @param worker.imageManager.dockerImage Docker-in-Docker sidecar image
+  ## @param worker.imageManager.storageSizeLimit Ephemeral Docker storage limit
+  ## @param worker.imageManager.registryAuthSecret Existing Secret containing registry username and password. If empty, ECR uses AWS role credentials (EKS Pod Identity/IRSA) and Artifact Registry uses Google application-default credentials.
+  ## @param worker.imageManager.registryUsernameKey Username key in registryAuthSecret
+  ## @param worker.imageManager.registryPasswordKey Password key in registryAuthSecret
+  ## @param worker.imageManager.resources Docker sidecar resource requests and limits
+  ##
+  imageManager:
+    enabled: false
+    dockerImage: docker:28-dind
+    storageSizeLimit: 20Gi
+    registryAuthSecret: ""
+    registryUsernameKey: username
+    registryPasswordKey: password
+    resources: {}
   ## @param worker.extraContainerPorts Optionally specify extra list of additional ports for worker containers. Only effective with worker.enableHelmDeployment.
   ## e.g:
   ## extraContainerPorts:

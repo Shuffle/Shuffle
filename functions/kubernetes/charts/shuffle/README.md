@@ -25,6 +25,62 @@ Make sure that no other application is deployed to the shuffle namespace, as shu
 
 Only a single deployment of shuffle is supported per namespace.
 
+### Hybrid EKS with Amazon ECR (early Worker build)
+
+The ECR-capable Worker uses the AWS SDK's default credential chain. Associate an
+IAM role with the **Worker** service account through EKS Pod Identity or IRSA;
+no stored AWS access keys or registry password secret are required. ECR tokens
+are cached per registry and refreshed on demand five minutes before expiry.
+
+Apply these overrides to your existing hybrid values; retain the settings that
+disable the local backend, frontend, and OpenSearch. The preview tag must be
+published to your image registry before EKS can pull it.
+
+```yaml
+shuffle:
+  hybrid: true
+  baseUrl: https://ca.shuffler.io
+  appRegistry: 123456789012.dkr.ecr.ca-central-1.amazonaws.com
+  appRegistryInsecure: false
+  appBaseImageName: frikky/shuffle
+orborus:
+  manageWorkerDeployments: false
+worker:
+  enableHelmDeployment: true
+  image:
+    tag: 2.3.1-ecr-preview.1 # Publish/load this preview image before upgrading.
+  imageManager:
+    enabled: true
+    registryAuthSecret: ""
+  serviceAccount:
+    create: true
+    name: shuffle-worker
+    # IRSA only; Pod Identity uses an association instead of this annotation.
+    # annotations:
+    #   eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/shuffle-worker
+```
+
+Retain the existing Orborus environment authentication and Cloud configuration.
+Workflow-triggered private-app downloads use the execution token without an
+`Org-Id` header; no additional download credential is needed.
+
+Pre-create the ECR repository `frikky/shuffle` (or the repository configured by
+`appBaseImageName`). The Worker's IAM role needs `ecr:GetAuthorizationToken` on
+`*`, plus `ecr:BatchCheckLayerAvailability`, `ecr:BatchGetImage`,
+`ecr:GetDownloadUrlForLayer`, `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`,
+`ecr:CompleteLayerUpload`, and `ecr:PutImage` on the app repository ARN. The
+Worker does not create repositories or IAM resources.
+
+App images are pulled by the EKS **node IAM role**, not the Worker's Pod Identity
+role. Configure the node role with ECR pull permissions and any required
+cross-account repository policy. EKS refreshes its node pull credentials; do
+not use a manually generated 12-hour ECR token as a permanent pull secret.
+
+The image manager still needs EC2-backed nodes and a privileged Docker sidecar.
+The sidecar keeps its Unix socket and binds its unauthenticated TCP API only to
+`127.0.0.1:2375`, shared within the Worker pod. It is not exposed through a
+Service or a host port. This does not remove the sidecar's privileged access.
+
 ## Uninstallation
 
 ```sh
@@ -173,7 +229,39 @@ You can override any value set in `app.*` (e.g. `app.image`, `app.replicaCount`,
 
 It is possible to use a hybrid approach - deploy some apps using helm, while still allowing Worker to create additional apps on-demand.
 
-If you do not want Worker to manage app deployments, set `worker.manageAppDeployments=true`. This effectively removes the required permissions from the Shuffle Worker Kubernetes Service Account.
+For a cloud-connected hybrid cluster without a local Shuffle backend, the Worker can copy app images from Shuffle Cloud into a private registry. Enable the Helm-managed Worker and `worker.imageManager.enabled`, set `shuffle.appRegistry`, and disable Orborus-managed Worker deployments. The Worker Pod runs a privileged Docker sidecar used only for image load and push. For username/password authentication, `worker.imageManager.registryAuthSecret` contains the configured username and password keys. For Google Artifact Registry, a Worker build containing ADC support automatically uses Google application-default credentials when no explicit registry credentials are configured. On GKE, grant the Worker's workload identity Artifact Registry Writer access to the repository. Tokens are cached in memory and refreshed on expiry; no JSON key or Docker login is needed. Explicit registry credentials take precedence.
+
+Kubernetes image pulls are authenticated separately. Configure `app.serviceAccount.imagePullSecrets` when needed; on GKE, grant the node service account Artifact Registry Reader access instead. Workload Identity on the Worker does not change the identity used by kubelet to pull app images.
+
+The chart omits the backend app-builder PVC in Hybrid mode when `backend.replicaCount=0` and backend HPA is disabled. A local backend still requires this claim even when `persistence.enabled=false`.
+
+```yaml
+shuffle:
+  hybrid: true
+  appRegistry: registry.example.com
+
+orborus:
+  manageWorkerDeployments: false
+
+worker:
+  enableHelmDeployment: true
+  imageManager:
+    enabled: true
+    registryAuthSecret: shuffle-app-registry-credentials
+
+app:
+  serviceAccount:
+    imagePullSecrets:
+      - shuffle-app-registry-pull
+```
+
+On first use, the Worker downloads the image archive from Shuffle Cloud, loads it into its Pod-local Docker daemon, pushes it to `shuffle.appRegistry`, verifies the pushed manifest, and creates a digest-pinned app Deployment. On the next use after seven days, it checks Cloud again, using conditional downloads when an ETag is available. A per-image ConfigMap persists the last successful check, digest, and a refresh claim across Worker restarts and replicas; it contains no execution credentials. Apply the updated Worker RBAC when upgrading. Failed refreshes retain the previous digest and retry after one hour. Explicit image refresh requests bypass the weekly interval. `SHUFFLE_AUTO_IMAGE_DOWNLOAD=false` disables automatic checks.
+
+Changed images receive versioned app service names so new actions use the replacement while already-dispatched actions keep their existing service. Unchanged digests reuse the same Deployment. Old app Deployments and Services are deliberately retained; monitor their resource usage and remove unused versions only after executions using them have drained. No internal image-manager HTTP service is exposed, and no Cloud backend deployment is required. Servers without conditional-download support transfer the full archive on each weekly check.
+
+For Artifact Registry, use `shuffle.appRegistry: REGION-docker.pkg.dev/PROJECT/REPOSITORY` and `shuffle.appBaseImageName: frikky/shuffle`. GitHub then maps to `REGION-docker.pkg.dev/PROJECT/REPOSITORY/frikky/shuffle:github_1.1.0`. These settings apply to all Worker-managed app images. Enabled Helm apps also inherit `shuffle.appRegistry` when their registry is empty. Set explicit `apps.<key>.image.registry`, `repository`, and `tag` values to retain existing Docker Hub or custom image paths; inspect `helm template` before applying a global registry change. `global.imageRegistry`, if set, overrides Helm image registries and should be empty for a mixed-registry deployment. See the [Hybrid Kubernetes setup](https://shuffler.io/docs/configuration#kubernetes-runtime) for the GKE IAM and Helm configuration.
+
+If you do not want Worker to manage app deployments, set `worker.manageAppDeployments=false`. This effectively removes the required permissions from the Shuffle Worker Kubernetes Service Account.
 You are required to deploy all apps that are in use by your Shuffle instance manually using Helm.
 
 ### Shuffle App Service Accounts
@@ -248,7 +336,8 @@ The password should be provided with the `SHUFFLE_OPENSEARCH_PASSWORD` env varia
 | `shuffle.hybrid`           | Connect this Kubernetes location to the Shuffle cloud backend                                                              | `false`         |
 | `shuffle.baseUrl`          | The external base URL under which Shuffle is reachable.                                                                    | `""`            |
 | `shuffle.org`              | Default shuffle organization                                                                                               | `Shuffle`       |
-| `shuffle.appRegistry`      | The registry from / to which shuffle apps are pulled / pushed                                                              | `docker.io`     |
+| `shuffle.environmentName`  | Hybrid execution environment name. Defaults to shuffle.org when empty.                                                     | `""`            |
+| `shuffle.appRegistry`      | Registry host and optional repository prefix for Shuffle apps (e.g. REGION-docker.pkg.dev/PROJECT/REPOSITORY)                | `docker.io`     |
 | `shuffle.appRegistryInsecure` | Use HTTP when pushing apps to the private registry                                                                       | `false`         |
 | `shuffle.appBaseImageName` | The base image used for shuffle apps. The final image for an app is <appRegistry>/<appBaseImageName>:<appName>_<appVersion> | `frikky/shuffle` |
 | `shuffle.timezone`         | The timezone used by Shuffle                                                                                               | `Europe/Berlin` |
@@ -486,6 +575,7 @@ The password should be provided with the `SHUFFLE_OPENSEARCH_PASSWORD` env varia
 | `orborus.image.digest`                                      | orborus image digest in the way sha256:aa.... Please note this parameter, if set, will override the tag image tag (immutable tags are recommended)                                                                                 | `""`                      |
 | `orborus.image.pullPolicy`                                  | orborus image pull policy                                                                                                                                                                                                          | `IfNotPresent`            |
 | `orborus.image.pullSecrets`                                 | orborus image pull secrets                                                                                                                                                                                                         | `[]`                      |
+| `orborus.backendUrl`                                        | URL Orborus uses to reach the backend. Defaults to shuffle.baseUrl, or the backend service if that is empty.                                                                                                                       | `""`                      |
 | `orborus.replicaCount`                                      | Number of orborus replicas to deploy                                                                                                                                                                                               | `1`                       |
 | `orborus.extraContainerPorts`                               | Optionally specify extra list of additional ports for orborus containers                                                                                                                                                           | `[]`                      |
 | `orborus.livenessProbe.enabled`                             | Enable livenessProbe on orborus containers                                                                                                                                                                                         | `false`                   |
@@ -597,6 +687,13 @@ The password should be provided with the `SHUFFLE_OPENSEARCH_PASSWORD` env varia
 | `worker.image.pullSecrets`                                 | worker image pull secrets. Only effective with worker.enableHelmDeployment.                                                                                                                                                     | `[]`                     |
 | `worker.replicaCount`                                      | Number of worker replicas to deploy. Only effective with worker.enableHelmDeployment.                                                                                                                                           | `1`                      |
 | `worker.containerPorts.http`                               | backend HTTP container port                                                                                                                                                                                                     | `33333`                  |
+| `worker.imageManager.enabled`                              | Enable the hybrid Worker image manager. Requires a privileged Docker sidecar and a Helm-managed Worker.                                                                                                                         | `false`                  |
+| `worker.imageManager.dockerImage`                          | Docker-in-Docker sidecar image                                                                                                                                                                                                  | `docker:28-dind`         |
+| `worker.imageManager.storageSizeLimit`                     | Ephemeral Docker storage limit                                                                                                                                                                                                  | `20Gi`                   |
+| `worker.imageManager.registryAuthSecret`                   | Existing Secret containing registry username and password. Empty uses AWS role credentials for ECR or Google ADC for Artifact Registry when supported by the Worker image.                                                    | `""`                     |
+| `worker.imageManager.registryUsernameKey`                  | Username key in registryAuthSecret                                                                                                                                                                                              | `username`               |
+| `worker.imageManager.registryPasswordKey`                  | Password key in registryAuthSecret                                                                                                                                                                                              | `password`               |
+| `worker.imageManager.resources`                            | Docker sidecar resource requests and limits                                                                                                                                                                                     | `{}`                     |
 | `worker.extraContainerPorts`                               | Optionally specify extra list of additional ports for worker containers. Only effective with worker.enableHelmDeployment.                                                                                                       | `[]`                     |
 | `worker.livenessProbe.enabled`                             | Enable livenessProbe on worker containers. Only effective with worker.enableHelmDeployment.                                                                                                                                     | `false`                  |
 | `worker.livenessProbe.initialDelaySeconds`                 | Initial delay seconds for livenessProbe                                                                                                                                                                                         | `0`                      |
