@@ -31,6 +31,7 @@ import (
 	"io/ioutil"
 	"log"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 
@@ -78,6 +79,7 @@ func getParsedTar(tw *tar.Writer, baseDir, extra string) error {
 
 			// Read the actual Dockerfile
 			readFile, err := ioutil.ReadAll(fileReader)
+			fileReader.Close()
 			if err != nil {
 				log.Printf("Not file: %s", err)
 				return err
@@ -142,6 +144,7 @@ func getParsedTarMemory(fs billy.Filesystem, tw *tar.Writer, baseDir, extra stri
 
 			//log.Printf("FILENAME: %s", filename)
 			readFile, err := ioutil.ReadAll(fileReader)
+			fileReader.Close()
 			if err != nil {
 				log.Printf("Not file: %s", err)
 				return err
@@ -208,11 +211,11 @@ func buildImageMemory(fs billy.Filesystem, tags []string, dockerfileFolder strin
 	ctx := context.Background()
 	// client, err := client.NewEnvClient()
 	client, _, err := shuffle.GetDockerClient()
-	defer client.Close()
 	if err != nil {
 		log.Printf("Unable to create docker client: %s", err)
 		return err
 	}
+	defer client.Close()
 
 	buf := new(bytes.Buffer)
 	tw := tar.NewWriter(buf)
@@ -224,6 +227,7 @@ func buildImageMemory(fs billy.Filesystem, tags []string, dockerfileFolder strin
 		log.Printf("Tar issue: %s", err)
 		return err
 	}
+	if err := tw.Close(); err != nil { return err }
 
 	dockerFileTarReader := bytes.NewReader(buf.Bytes())
 
@@ -267,6 +271,26 @@ func buildImageMemory(fs billy.Filesystem, tags []string, dockerfileFolder strin
 		dockerFileTarReader,
 		buildOptions,
 	)
+	if err != nil { return err }
+	if imageBuildResponse.Body == nil { return errors.New("Docker returned no build result") }
+	if !downloadIfFail {
+		defer imageBuildResponse.Body.Close()
+		decoder := json.NewDecoder(imageBuildResponse.Body)
+		for {
+			var message struct {
+				Stream string `json:"stream"`
+				Error string `json:"error"`
+				ErrorDetail struct { Message string `json:"message"` } `json:"errorDetail"`
+			}
+			if err := decoder.Decode(&message); err != nil {
+				if err == io.EOF { return nil }
+				return fmt.Errorf("read Docker build result: %w", err)
+			}
+			if message.Error != "" { return fmt.Errorf("Docker image build failed: %s", message.Error) }
+			if message.ErrorDetail.Message != "" { return fmt.Errorf("Docker image build failed: %s", message.ErrorDetail.Message) }
+			if message.Stream != "" { log.Printf("[INFO] Docker build: %s", message.Stream) }
+		}
+	}
 
 	//log.Printf("RESPONSE: %#v", imageBuildResponse)
 	//log.Printf("Response: %#v", imageBuildResponse.Body)
@@ -277,7 +301,7 @@ func buildImageMemory(fs billy.Filesystem, tags []string, dockerfileFolder strin
 		buildBuf := new(strings.Builder)
 		_, newerr := io.Copy(buildBuf, imageBuildResponse.Body)
 		if newerr != nil {
-			log.Printf("[WARNING] Failed reading Docker build STDOUT: %s", newerr)
+			return fmt.Errorf("read Docker build result: %w", newerr)
 		} else {
 			log.Printf("[INFO] STRING: %s", buildBuf.String())
 			if strings.Contains(buildBuf.String(), "errorDetail") {
@@ -418,6 +442,9 @@ func buildImage(tags []string, dockerfileLocation string) error {
 
 		if podListErr != nil || len(backendPodList.Items) == 0 {
 			fmt.Println("Error getting backend pod or no pod found:", podListErr)
+			if podListErr == nil {
+				return errors.New("no backend pod found for the app image build")
+			}
 			return podListErr
 		}
 
@@ -538,11 +565,11 @@ func buildImage(tags []string, dockerfileLocation string) error {
 	ctx := context.Background()
 	// client, err := client.NewEnvClient()
 	client, _, err := shuffle.GetDockerClient()
-	defer client.Close()
 	if err != nil {
 		log.Printf("Unable to create docker client: %s", err)
 		return err
 	}
+	defer client.Close()
 
 	log.Printf("[INFO] Docker Tags: %s", tags)
 	log.Printf("[DEBUG] Dockerfile location: %s", dockerfileLocation)
@@ -554,7 +581,6 @@ func buildImage(tags []string, dockerfileLocation string) error {
 	// Create a buffer
 	buf := new(bytes.Buffer)
 	tw := tar.NewWriter(buf)
-	defer tw.Close()
 
 	// Use the directory part of the dockerfile path
 	baseDir := strings.Join(dockerfileSplit[0:len(dockerfileSplit)-1], "/")
@@ -563,6 +589,10 @@ func buildImage(tags []string, dockerfileLocation string) error {
 	err = getParsedTar(tw, filepath.FromSlash(baseDir), "")
 	if err != nil {
 		log.Printf("[ERROR] Tar issue during app build: %s", err)
+		return err
+	}
+	if err := tw.Close(); err != nil {
+		return err
 	}
 
 	dockerFileTarReader := bytes.NewReader(buf.Bytes())
@@ -828,15 +858,24 @@ func getDockerImage(resp http.ResponseWriter, request *http.Request) {
 
 				if len(imageName) > 0 && len(imageVersion) > 0 {
 					foundApp := shuffle.WorkflowApp{}
+					foundSpecID := ""
 					imageName = strings.ToLower(imageName)
 					imageVersion = strings.ToLower(imageVersion)
 					log.Printf("[DEBUG] Docker Looking for appname %s with version %s", imageName, imageVersion)
 
 					for _, app := range workflowapps {
-						if strings.ToLower(strings.Replace(app.Name, " ", "_", -1)) == imageName && app.AppVersion == imageVersion {
+						if strings.ToLower(strings.Replace(app.Name, " ", "_", -1)) == imageName {
 							if app.Generated {
+								selected, versionErr := shuffle.GetOpenAPIAppVersion(ctx, app, imageVersion)
+								if versionErr != nil {
+									continue
+								}
 								log.Printf("[DEBUG] Found matching app %s:%s - %s", imageName, imageVersion, app.ID)
-								foundApp = app
+								foundApp = selected
+								foundSpecID = app.ID
+								if imageVersion != app.AppVersion {
+									foundSpecID = shuffle.OpenAPIAppVersionID(app.ID, imageVersion)
+								}
 								break
 							} else {
 								log.Printf("[WARNING] Trying to rebuild app that isn't generated - not allowed. Looking further.")
@@ -847,21 +886,21 @@ func getDockerImage(resp http.ResponseWriter, request *http.Request) {
 					}
 
 					if len(foundApp.ID) > 0 {
-						openApiApp, err := shuffle.GetOpenApiDatastore(ctx, foundApp.ID)
+						openApiApp, err := shuffle.GetOpenApiDatastore(ctx, foundSpecID)
 						if err != nil {
 							log.Printf("[ERROR] Failed getting OpenAPI app %s to database: %s", foundApp.ID, err)
 						} else {
 							log.Printf("[DEBUG] Found OpenAPI app for %s as generated - now building!", version.Name)
 							user := shuffle.User{}
 
-							//img = version.Name
-							if len(alternativeName) > 0 {
-								tagFound = alternativeName
-							} else {
-								tagFound = version.Name
+							rebuild := httptest.NewRecorder()
+							buildSwaggerApp(rebuild, []byte(openApiApp.Body), user, false, foundApp)
+							if rebuild.Code != http.StatusOK {
+								resp.WriteHeader(rebuild.Code)
+								resp.Write(rebuild.Body.Bytes())
+								return
 							}
-
-							buildSwaggerApp(resp, []byte(openApiApp.Body), user, false)
+							tagFound = openAPIBuiltImageTag(foundApp)
 						}
 					}
 				}
@@ -999,7 +1038,13 @@ func handleRemoteDownloadApp(resp http.ResponseWriter, ctx context.Context, user
 			return
 		}
 
-		buildSwaggerApp(resp, []byte(newapp.Body), user, true)
+		target, err := remoteOpenAPIRebuildTarget(appId, app.App)
+		if err != nil {
+			resp.WriteHeader(http.StatusBadGateway)
+			json.NewEncoder(resp).Encode(map[string]interface{}{"success": false, "reason": err.Error()})
+			return
+		}
+		buildSwaggerApp(resp, []byte(newapp.Body), user, true, target)
 		return
 	}
 }
@@ -1096,5 +1141,5 @@ func activateWorkflowAppDocker(resp http.ResponseWriter, request *http.Request) 
 	}
 
 	log.Printf("[INFO] User %s (%s) is activating %s. Public: %t, Shared: %t", user.Username, user.Id, app.Name, app.Public, app.Sharing)
-	buildSwaggerApp(resp, []byte(openApiApp.Body), user, true)
+	buildSwaggerApp(resp, []byte(openApiApp.Body), user, true, *app)
 }

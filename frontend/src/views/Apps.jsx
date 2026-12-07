@@ -1007,7 +1007,7 @@ const Apps = (props) => {
             onClick={() => {
               setDeleteModalOpen(true);
             }}
-		    disabled={sharingConfiguration === undefined || sharingConfiguration === null || sharingConfiguration == "public"}
+		    disabled={isCloud ? sharingConfiguration !== "you" : userdata?.admin !== "true"}
           >
             <DeleteIcon />
           </Button>
@@ -1142,7 +1142,7 @@ const Apps = (props) => {
           selectedApp.versions !== undefined &&
           selectedApp.versions.length > 1 ? (
             <Select
-              defaultValue={selectedApp.app_version}
+              value={selectedApp.app_version}
               onChange={(event) => {
                 console.log("Changing version to index " + event.target.value);
                 const newversion = selectedApp.versions.find(
@@ -1154,7 +1154,7 @@ const Apps = (props) => {
 				setSharingConfiguration(selectedApp.sharing === true ? "public" : "you")
 
                 if (newversion !== undefined && newversion !== null) {
-                  getApp(newversion.id, true);
+                  getApp(newversion.id, true, newversion.version);
                 }
               }}
               style={{
@@ -2426,8 +2426,8 @@ const Apps = (props) => {
       });
   };
 
-  const getApp = (appId, setApp) => {
-    fetch(globalUrl + "/api/v1/apps/" + appId + "/config?openapi=false", {
+  const getApp = (appId, setApp, version) => {
+    fetch(globalUrl + "/api/v1/apps/" + appId + "/config?openapi=false" + (version ? "&version=" + encodeURIComponent(version) : ""), {
       headers: {
         Accept: "application/json",
       },
@@ -2437,12 +2437,14 @@ const Apps = (props) => {
         if (response.status === 200) {
           //toast("Successfully GOT app "+appId)
         } else {
-          toast("Failed getting app");
+          throw new Error("Failed loading the selected app version");
         }
 
         return response.json();
       })
       .then((responseJson) => {
+        if (responseJson.app) responseJson = JSON.parse(atob(responseJson.app));
+        if (version && responseJson.app_version !== version) throw new Error("The backend did not return the selected app version");
         console.log(responseJson);
 
         if (setApp) {
@@ -2490,13 +2492,16 @@ const Apps = (props) => {
       credentials: "include",
     })
       .then((response) => {
-        if (response.status === 200) {
+        return response.json();
+      })
+      .then((result) => {
+        if (result.success === true) {
           toast("Successfully deleted app");
           setTimeout(() => {
             getApps();
           }, 1000);
         } else {
-          toast("Failed deleting app. Does it still exist?");
+          toast(result.reason || "Failed deleting app. Does it still exist?");
         }
       })
       .catch((error) => {

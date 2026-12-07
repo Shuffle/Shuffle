@@ -104,7 +104,8 @@ var startAction string
 var downloadedImages sync.Map
 
 type ImageDownloadBody struct {
-	Image string `json:"image"`
+	Image      string `json:"image"`
+	ExpectedID string `json:"expected_image_id,omitempty"`
 }
 
 type ImageRequest struct {
@@ -3164,6 +3165,21 @@ func getWorkerBackendExecution(auth string, executionId string) (*shuffle.Workfl
 	return workflowExecution, nil
 }
 
+func retainWorkerActionResult(ctx context.Context, actionResult shuffle.ActionResult) error {
+	if !isTerminalResultStatus(actionResult.Status) || actionResult.Action.AppName == "shuffle-subflow" || actionResult.Action.AppName == "shuffle-subflow-v2" || actionResult.Action.AppName == "Shuffle Workflow" || actionResult.Action.AppName == "User Input" || actionResult.Action.AppName == "shuffle-ai" || actionResult.Action.AppName == "AI Agent" || actionResult.Action.AppName == "Shuffle Agent" {
+		return nil
+	}
+	key := fmt.Sprintf("%s_%s_result", actionResult.ExecutionId, actionResult.Action.ID)
+	if _, err := shuffle.GetCache(ctx, key); err == nil {
+		return nil
+	}
+	data, err := json.Marshal(shuffle.FixActionResultOutput(actionResult))
+	if err != nil {
+		return err
+	}
+	return shuffle.SetCache(ctx, key, data, 35)
+}
+
 func handleWorkflowQueue(resp http.ResponseWriter, request *http.Request) {
 	if request.Body == nil {
 		resp.WriteHeader(http.StatusBadRequest)
@@ -3247,10 +3263,14 @@ func handleWorkflowQueue(resp http.ResponseWriter, request *http.Request) {
 		}
 	}
 
+	// Route callbacks using the saved workflow, not an app's echoed metadata.
+	if action := shuffle.GetAction(*workflowExecution, actionResult.Action.ID, environment); action.ID != "" {
+		actionResult.Action.Environment = action.Environment
+	}
 	// Not doing environment as we don't want to hook a worker to specific env. It should just not handle cloud actions
 	// limiting a worker to an env will not allow us to run multiple orborus in the same server?
 	if strings.EqualFold(actionResult.Action.Environment, "cloud") {
-		log.Printf("[WARNING] Got an action for %s environment forwarding it to the backend", actionResult.Action.Environment)
+		log.Printf("[WARNING][%s] Got an action for %s environment forwarding it to the backend", workflowExecution.ExecutionId, actionResult.Action.Environment)
 
 		streamUrl := fmt.Sprintf("%s/api/v1/streams", baseUrl)
 		req, err := http.NewRequest(
@@ -3287,20 +3307,9 @@ func handleWorkflowQueue(resp http.ResponseWriter, request *http.Request) {
 	log.Printf("[DEBUG][%s] Action: Received, Label: '%s', Action: '%s', Status: %s, Run status: %s, Extra=Retry:%d", workflowExecution.ExecutionId, actionResult.Action.Label, actionResult.Action.AppName, actionResult.Status, workflowExecution.Status, retries)
 	// Keep ordinary completed app results even if the update lock is busy.
 	// Control-flow apps still need ParsedExecutionResult to decide their status.
-	if isTerminalResultStatus(actionResult.Status) && actionResult.Action.AppName != "shuffle-subflow" && actionResult.Action.AppName != "shuffle-subflow-v2" && actionResult.Action.AppName != "Shuffle Workflow" && actionResult.Action.AppName != "User Input" && actionResult.Action.AppName != "shuffle-ai" && actionResult.Action.AppName != "AI Agent" && actionResult.Action.AppName != "Shuffle Agent" {
-		key := fmt.Sprintf("%s_%s_result", actionResult.ExecutionId, actionResult.Action.ID)
-		if _, err := shuffle.GetCache(ctx, key); err != nil {
-			data, err := json.Marshal(shuffle.FixActionResultOutput(actionResult))
-			if err == nil {
-				err = shuffle.SetCache(ctx, key, data, 35)
-			}
-			if err != nil {
-				log.Printf("[WARNING][%s] Failed retaining completed app result: %s", actionResult.ExecutionId, err)
-				resp.WriteHeader(http.StatusServiceUnavailable)
-				resp.Write([]byte(`{"success":false,"reason":"Failed retaining app result"}`))
-				return
-			}
-		}
+	if err := retainWorkerActionResult(ctx, actionResult); err != nil {
+		// Keep the original payload while the update claim probes recovering cache replicas.
+		log.Printf("[WARNING][%s] App result awaits cache recovery: %s", actionResult.ExecutionId, err)
 	}
 
 	// results = append(results, actionResult)
@@ -3329,9 +3338,14 @@ func runWorkflowExecutionTransaction(ctx context.Context, attempts int64, workfl
 		newClaimKey := fmt.Sprintf("workflowexecution_%s_update", workflowExecutionId)
 		claimed := false
 		var claimErr error
-		for attempt := 0; attempt < 300; attempt++ {
+		deadline := time.Now().Add(30 * time.Second)
+		for attempt := 0; attempt < 300 && time.Now().Before(deadline); attempt++ {
+			if err := ctx.Err(); err != nil {
+				claimErr = err
+				break
+			}
 			claimed, claimErr = shuffle.ClaimCacheKey(newClaimKey, 120)
-			if claimErr != nil || claimed {
+			if claimed {
 				break
 			}
 
@@ -3346,6 +3360,13 @@ func runWorkflowExecutionTransaction(ctx context.Context, attempts int64, workfl
 		}
 
 		claimKey = newClaimKey
+	}
+
+	if err := retainWorkerActionResult(ctx, actionResult); err != nil {
+		log.Printf("[WARNING][%s] Failed retaining completed app result after claim: %s", workflowExecutionId, err)
+		resp.WriteHeader(http.StatusServiceUnavailable)
+		resp.Write([]byte(`{"success":false,"reason":"Failed retaining app result"}`))
+		return
 	}
 
 	workflowExecution, err := shuffle.GetWorkflowExecution(ctx, workflowExecutionId)
@@ -5540,6 +5561,61 @@ func handleRunExecution(resp http.ResponseWriter, request *http.Request) {
 	go processRunExecution(execRequest)
 }
 
+// A save can reach any backend replica, but its freshly built image is local to
+// that replica. Only trust callers present in the configured backend's task DNS.
+func openAPIRefreshSource(backend, remoteAddr string, addresses []net.IPAddr) string {
+	base, err := url.Parse(backend)
+	if err != nil || base.Scheme != "http" || base.Hostname() == "" {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil || net.ParseIP(host) == nil {
+		return ""
+	}
+	for _, address := range addresses {
+		if !address.IP.Equal(net.ParseIP(host)) {
+			continue
+		}
+		port := base.Port()
+		if port == "" {
+			port = "80"
+		}
+		return net.JoinHostPort(host, port)
+	}
+	return ""
+}
+
+type openAPIRefreshTransport struct {
+	backendHost, sourceHost string
+	transport               http.RoundTripper
+}
+
+func (t openAPIRefreshTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	if request.URL.Scheme == "http" && request.URL.Host == t.backendHost && request.URL.Path == "/api/v1/get_docker_image" {
+		request = request.Clone(request.Context())
+		request.URL.Host = t.sourceHost
+	}
+	return t.transport.RoundTrip(request)
+}
+
+func openAPIImageDownloadClient(ctx context.Context, remoteAddr string) *http.Client {
+	client := &http.Client{Timeout: imagedownloadTimeout}
+	backend, err := url.Parse(os.Getenv("BASE_URL"))
+	if err != nil || backend.Scheme != "http" || (os.Getenv("SHUFFLE_SWARM_CONFIG") != "run" && os.Getenv("SHUFFLE_SWARM_CONFIG") != "swarm") {
+		return client
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	addresses, err := net.DefaultResolver.LookupIPAddr(lookupCtx, "tasks."+backend.Hostname())
+	if err != nil {
+		return client
+	}
+	if source := openAPIRefreshSource(backend.String(), remoteAddr, addresses); source != "" {
+		client.Transport = openAPIRefreshTransport{backendHost: backend.Host, sourceHost: source, transport: http.DefaultTransport}
+	}
+	return client
+}
+
 func handleDownloadImage(resp http.ResponseWriter, request *http.Request) {
 	// Read the request body
 	defer request.Body.Close()
@@ -5558,6 +5634,41 @@ func handleDownloadImage(resp http.ResponseWriter, request *http.Request) {
 		log.Printf("[ERROR] Error in unmarshalling body: %s", err)
 		resp.WriteHeader(401)
 		resp.Write([]byte(fmt.Sprintf(`{"success": false, "reason": "%s"}`, err)))
+		return
+	}
+
+	if imageBody.ExpectedID != "" {
+		runtimeTag, tagErr := shuffle.DockerImageBuildTag(imageBody.Image, imageBody.ExpectedID)
+		if tagErr != nil {
+			http.Error(resp, tagErr.Error(), http.StatusBadRequest)
+			return
+		}
+		client, _, clientErr := shuffle.GetDockerClient()
+		if clientErr != nil {
+			http.Error(resp, "Failed connecting to Docker", http.StatusBadGateway)
+			return
+		}
+		defer client.Close()
+		loaded, _, inspectErr := client.ImageInspectWithRaw(request.Context(), imageBody.Image)
+		if inspectErr != nil || loaded.ID != imageBody.ExpectedID {
+			if downloadErr := shuffle.RefreshDockerImageBackend(request.Context(), openAPIImageDownloadClient(request.Context(), request.RemoteAddr), imageBody.Image, imageBody.ExpectedID); downloadErr != nil {
+				resp.WriteHeader(http.StatusBadGateway)
+				json.NewEncoder(resp).Encode(map[string]interface{}{"success": false, "reason": downloadErr.Error()})
+				return
+			}
+			loaded, _, inspectErr = client.ImageInspectWithRaw(request.Context(), imageBody.Image)
+		}
+		if inspectErr != nil || loaded.ID != imageBody.ExpectedID {
+			resp.WriteHeader(http.StatusConflict)
+			json.NewEncoder(resp).Encode(map[string]interface{}{"success": false, "reason": "Downloaded image does not match the new build"})
+			return
+		}
+		if tagErr := client.ImageTag(request.Context(), loaded.ID, runtimeTag); tagErr != nil {
+			http.Error(resp, "Failed tagging verified image", http.StatusBadGateway)
+			return
+		}
+		downloadedImages.Store(imageBody.Image, true)
+		json.NewEncoder(resp).Encode(map[string]interface{}{"success": true, "image_id": loaded.ID})
 		return
 	}
 

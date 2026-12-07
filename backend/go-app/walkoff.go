@@ -3,6 +3,8 @@ package main
 import (
 	"github.com/shuffle/shuffle-shared"
 
+	"archive/tar"
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -16,6 +18,7 @@ import (
 	"net/http"
 
 	"os"
+	"path"
 
 	"strconv"
 	"strings"
@@ -2804,8 +2807,143 @@ func handleUserInput(trigger shuffle.Trigger, organizationId string, workflowId 
 	return nil
 }
 
+const pythonUploadLimit = 32 << 20
+
+var errPythonAppOwnership = errors.New("app name and version already belong to another organization")
+
+// Keep uploads in memory: archive paths must never escape into the backend filesystem.
+func readPythonAppArchive(data []byte) (billy.Filesystem, error) {
+	archive, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return nil, fmt.Errorf("invalid app zip: %w", err)
+	}
+	if len(archive.File) > 1000 {
+		return nil, errors.New("app zip has too many entries")
+	}
+	fs := memfs.New()
+	root := ""
+	builds := 0
+	total := int64(0)
+	seen := make(map[string]bool)
+	for _, file := range archive.File {
+		name := strings.TrimSuffix(file.Name, "/")
+		if name == "" || path.IsAbs(name) || strings.Contains(name, "\\") || strings.Contains(name, ":") || path.Clean(name) != name || name == ".." || strings.HasPrefix(name, "../") || seen[name] {
+			return nil, fmt.Errorf("invalid or duplicate archive path")
+		}
+		seen[name] = true
+		if file.FileInfo().IsDir() {
+			continue
+		}
+		if !file.Mode().IsRegular() {
+			return nil, errors.New("app zip must contain regular files only")
+		}
+		if file.UncompressedSize64 > 64<<20 {
+			return nil, errors.New("app zip is too large when expanded")
+		}
+		reader, err := file.Open()
+		if err != nil {
+			return nil, err
+		}
+		body, readErr := io.ReadAll(io.LimitReader(reader, (64<<20)-total+1))
+		closeErr := reader.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+		total += int64(len(body))
+		if total > 64<<20 {
+			return nil, errors.New("app zip is too large when expanded")
+		}
+		if err := fs.MkdirAll(path.Dir(name), 0755); err != nil {
+			return nil, err
+		}
+		destination, err := fs.Create(name)
+		if err != nil {
+			return nil, err
+		}
+		_, writeErr := destination.Write(body)
+		closeErr = destination.Close()
+		if writeErr != nil {
+			return nil, writeErr
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+		if path.Base(name) == "Dockerfile" {
+			builds++
+			root = path.Dir(name)
+		}
+	}
+	if builds != 1 {
+		return nil, errors.New("upload exactly one app containing Dockerfile, api.yaml and src/app.py")
+	}
+	fs, err = fs.Chroot(root)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range []string{"Dockerfile", "src/app.py"} {
+		if _, err := fs.Stat(name); err != nil {
+			return nil, fmt.Errorf("app zip is missing %s", name)
+		}
+	}
+	if _, err := fs.Stat("api.yaml"); err != nil {
+		if _, err := fs.Stat("api.yml"); err != nil {
+			return nil, errors.New("app zip is missing api.yaml or api.yml")
+		}
+	}
+	return fs, nil
+}
+
+func pythonAppSourceHash(fs billy.Filesystem, folder string) (string, error) {
+	var data bytes.Buffer
+	archive := tar.NewWriter(&data)
+	if err := getParsedTarMemory(fs, archive, folder, ""); err != nil {
+		return "", err
+	}
+	if err := archive.Close(); err != nil {
+		return "", err
+	}
+	return md5sum(data.Bytes()), nil
+}
+
+func installPythonApp(ctx context.Context, fs billy.Filesystem, build shuffle.BuildLaterStruct, app shuffle.WorkflowApp) error {
+	unlock, err := lockOpenAPIBuild("python-" + md5sum([]byte(build.Tags[0])))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return finishOpenAPIBuild(func() error {
+		if err := buildImageMemory(fs, build.Tags, build.Extra, false); err != nil {
+			return err
+		}
+		return verifyOpenAPIBuildImages(ctx, build.Tags)
+	}, func() error {
+		if err := shuffle.SetWorkflowAppDatastore(ctx, app, app.ID); err != nil {
+			return err
+		}
+		invalidatePythonApps(ctx, app)
+		return nil
+	}, func() error {
+		rolloutCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+		defer cancel()
+		return updateOpenAPIRuntime(rolloutCtx, build.Tags[0])
+	})
+}
+
+func invalidatePythonApps(ctx context.Context, app shuffle.WorkflowApp) {
+	for _, key := range []string{"workflowapps-sorted", "workflowapps-sorted-0", "workflowapps-sorted-100", "workflowapps-sorted-500", "workflowapps-sorted-1000", "all_apps", "apps_" + app.Owner, "apps_" + app.ReferenceOrg} {
+		_ = shuffle.DeleteCache(ctx, key)
+	}
+}
+
 // Onlyname is used to
 func IterateAppGithubFolders(ctx context.Context, fs billy.Filesystem, dir []os.FileInfo, extra string, onlyname string, forceUpdate, duringStartup bool) ([]shuffle.BuildLaterStruct, []shuffle.BuildLaterStruct, error) {
+	return iteratePythonApps(ctx, fs, dir, extra, onlyname, forceUpdate, duringStartup, map[string]shuffle.WorkflowApp{}, nil)
+}
+
+func iteratePythonApps(ctx context.Context, fs billy.Filesystem, dir []os.FileInfo, extra string, onlyname string, forceUpdate, duringStartup bool, pending map[string]shuffle.WorkflowApp, uploader *shuffle.User) ([]shuffle.BuildLaterStruct, []shuffle.BuildLaterStruct, error) {
 	var err error
 
 	allapps := []shuffle.WorkflowApp{}
@@ -2865,7 +3003,7 @@ func IterateAppGithubFolders(ctx context.Context, fs billy.Filesystem, dir []os.
 			}
 
 			// Go routine? Hmm, this can be super quick I guess
-			buildFirst, buildLast, err := IterateAppGithubFolders(ctx, fs, dir, tmpExtra, "", forceUpdate, false)
+			buildFirst, buildLast, err := iteratePythonApps(ctx, fs, dir, tmpExtra, "", forceUpdate, false, pending, uploader)
 
 			for _, item := range buildFirst {
 				buildLaterFirst = append(buildLaterFirst, item)
@@ -2877,12 +3015,7 @@ func IterateAppGithubFolders(ctx context.Context, fs billy.Filesystem, dir []os.
 
 			if err != nil {
 				log.Printf("[WARNING] Error reading folder: %s", err)
-				//buildFirst, buildLast, err := IterateAppGithubFolders(fs, dir, tmpExtra, "", forceUpdate, false)
-
-				if !forceUpdate {
-					continue
-					//return buildLaterFirst, buildLaterList, err
-				}
+				return buildLaterFirst, buildLaterList, err
 			}
 
 		case mode.IsRegular():
@@ -2907,6 +3040,7 @@ func IterateAppGithubFolders(ctx context.Context, fs billy.Filesystem, dir []os.
 				//log.Printf("HANDLING DOCKER FILEREADER - SEARCH&REPLACE?")
 
 				appfileData, err := ioutil.ReadAll(fileReader)
+				fileReader.Close()
 				if err != nil {
 					log.Printf("Failed reading %s: %s", fullPath, err)
 					continue
@@ -2917,45 +3051,19 @@ func IterateAppGithubFolders(ctx context.Context, fs billy.Filesystem, dir []os.
 					continue
 				}
 
-				// func md5sum(data []byte) string {
-				// Make hash
-				appPython := fmt.Sprintf("%s/src/app.py", extra)
-				appPythonReader, err := fs.Open(appPython)
-				if err != nil {
-					log.Printf("Failed to read python app %s", appPython)
-					continue
+				if _, err := fs.Stat(fmt.Sprintf("%ssrc/app.py", extra)); err != nil {
+					return buildLaterFirst, buildLaterList, fmt.Errorf("missing src/app.py in %s: %w", extra, err)
 				}
 
-				appPythonData, err := ioutil.ReadAll(appPythonReader)
-				if err != nil {
-					log.Printf("Failed reading appdata %s: %s", appPython, err)
-					continue
-				}
-
-				dockerFp := fmt.Sprintf("%s/Dockerfile", extra)
-				dockerfile, err := fs.Open(dockerFp)
-				if err != nil {
-					log.Printf("Failed to read dockerfil %s", appPython)
-					continue
-				}
-
-				dockerfileData, err := ioutil.ReadAll(dockerfile)
-				if err != nil {
-					log.Printf("Failed to read dockerfile")
-					continue
-				}
-
-				combined := []byte{}
-				combined = append(combined, appfileData...)
-				combined = append(combined, appPythonData...)
-				combined = append(combined, dockerfileData...)
-				md5 := md5sum(combined)
+				// Include requirements and helper modules, not just app.py and api.yaml.
+				md5, err := pythonAppSourceHash(fs, extra)
+				if err != nil { return buildLaterFirst, buildLaterList, err }
 
 				var workflowapp shuffle.WorkflowApp
 				err = gyaml.Unmarshal(appfileData, &workflowapp)
 				if err != nil {
 					log.Printf("[WARNING] Failed building workflowapp %s: %s", extra, err)
-					continue
+					return buildLaterFirst, buildLaterList, err
 					//return buildLaterFirst, buildLaterList, errors.New(fmt.Sprintf("Failed building %s: %s", extra, err))
 					//continue
 				}
@@ -3011,19 +3119,38 @@ func IterateAppGithubFolders(ctx context.Context, fs billy.Filesystem, dir []os.
 				}
 
 				if len(allapps) == 0 {
+					// A rebuild must not choose an identity from a stale per-process app list.
+					if forceUpdate { _ = shuffle.DeleteCache(ctx, "workflowapps-sorted-0") }
 					allapps, err = shuffle.GetAllWorkflowApps(ctx, 0, 0)
 					if err != nil {
 						log.Printf("[WARNING] Failed getting apps to verify: %s", err)
-						continue
+						return buildLaterFirst, buildLaterList, err
 					}
 				}
 
 				// Make an option to override existing apps?
 				//Hash string `json:"hash" datastore:"hash" yaml:"hash"` // api.yaml+dockerfile+src/app.py for apps
-				removeApps := []string{}
+				workflowapp.ID = ""
+				if uploader != nil {
+					workflowapp.Owner, workflowapp.ReferenceOrg = uploader.Id, uploader.ActiveOrg.Id
+				}
 				skip := false
 				for _, app := range allapps {
+					if app.Name != workflowapp.Name && openAPIBuiltImageTag(app) == tags[0] {
+						return buildLaterFirst, buildLaterList, fmt.Errorf("image tag conflicts with another app name")
+					}
 					if app.Name == workflowapp.Name && app.AppVersion == workflowapp.AppVersion {
+						if uploader != nil && ((app.ReferenceOrg != "" && app.ReferenceOrg != uploader.ActiveOrg.Id) || (app.Owner != "" && app.Owner != uploader.Id && app.ReferenceOrg != uploader.ActiveOrg.Id)) {
+							return buildLaterFirst, buildLaterList, errPythonAppOwnership
+						}
+						if app.Generated {
+							return buildLaterFirst, buildLaterList, fmt.Errorf("cannot replace an OpenAPI app with a Python upload")
+						}
+						workflowapp.ID, workflowapp.Created = app.ID, app.Created
+						workflowapp.Owner, workflowapp.ReferenceOrg = app.Owner, app.ReferenceOrg
+						if uploader != nil && workflowapp.Owner == "" && workflowapp.ReferenceOrg == "" {
+							workflowapp.Owner, workflowapp.ReferenceOrg = uploader.Id, uploader.ActiveOrg.Id
+						}
 						// FIXME: Check if there's a new APP_SDK as well.
 						// Skip this check if app_sdk is new.
 						if app.Hash == md5 && app.Hash != "" && !forceUpdate {
@@ -3032,7 +3159,7 @@ func IterateAppGithubFolders(ctx context.Context, fs billy.Filesystem, dir []os.
 						}
 
 						//log.Printf("Overriding app %s:%s as it exists but has different hash.", app.Name, app.AppVersion)
-						removeApps = append(removeApps, app.ID)
+						break
 					}
 				}
 
@@ -3091,20 +3218,12 @@ func IterateAppGithubFolders(ctx context.Context, fs billy.Filesystem, dir []os.
 				err = checkWorkflowApp(workflowapp)
 				if err != nil {
 					log.Printf("[DEBUG] %s for app %s:%s", err, workflowapp.Name, workflowapp.AppVersion)
-					continue
+					return buildLaterFirst, buildLaterList, err
 				}
 
-				if len(removeApps) > 0 {
-					for _, item := range removeApps {
-						log.Printf("[WARNING] Removing duplicate app: %s", item)
-						err = shuffle.DeleteKey(ctx, "workflowapp", item)
-						if err != nil {
-							log.Printf("[ERROR] Failed deleting duplicate %s: %s", item, err)
-						}
-					}
+				if workflowapp.ID == "" {
+					workflowapp.ID = uuid.NewV4().String()
 				}
-
-				workflowapp.ID = uuid.NewV4().String()
 				workflowapp.IsValid = true
 				workflowapp.Verified = true
 				workflowapp.Sharing = true
@@ -3112,11 +3231,9 @@ func IterateAppGithubFolders(ctx context.Context, fs billy.Filesystem, dir []os.
 				workflowapp.Hash = md5
 				workflowapp.Public = true
 
-				err = shuffle.SetWorkflowAppDatastore(ctx, workflowapp, workflowapp.ID)
-				if err != nil {
-					log.Printf("[WARNING] Failed setting workflowapp in intro: %s", err)
-					continue
-				}
+				workflowapp.Generated = false
+				if uploader != nil { workflowapp.Public, workflowapp.Sharing = false, false }
+				pending[workflowapp.ID] = workflowapp
 
 				/*
 					err = increaseStatisticsField(ctx, "total_apps_created", workflowapp.ID, 1, "")
@@ -3207,26 +3324,10 @@ func IterateAppGithubFolders(ctx context.Context, fs billy.Filesystem, dir []os.
 			}
 
 			handledImages = append(handledImages, item.Tags[0])
-			err = buildImageMemory(fs, item.Tags, item.Extra, true)
+			err = installPythonApp(ctx, fs, item, pending[item.Id])
 
 			if err != nil {
-				orgId := ""
-
-				log.Printf("[DEBUG] Failed image build memory. Creating notification with org %#v: %s", orgId, err)
-
-				if len(item.Tags) > 0 {
-					err = shuffle.CreateOrgNotification(
-						ctx,
-						fmt.Sprintf("App failed to build"),
-						fmt.Sprintf("The app %s with image %s failed to build. Check backend logs with docker! docker logs shuffle-backend", item.Tags[0], item.Extra),
-						fmt.Sprintf("/apps"),
-						orgId,
-						false,
-						"HIGH",
-						"APP_BUID",
-					)
-				}
-
+				return buildLaterFirst, buildLaterList, fmt.Errorf("app %s: %w", item.Tags[0], err)
 			} else {
 				if len(item.Tags) > 0 {
 					log.Printf("[INFO] Successfully built image %s", item.Tags[0])
@@ -3246,9 +3347,9 @@ func IterateAppGithubFolders(ctx context.Context, fs billy.Filesystem, dir []os.
 
 				handledImages = append(handledImages, item.Tags[0])
 
-				err = buildImageMemory(fs, item.Tags, item.Extra, true)
+				err = installPythonApp(ctx, fs, item, pending[item.Id])
 				if err != nil {
-					log.Printf("[INFO] Failed image build memory: %s", err)
+					return buildLaterFirst, buildLaterList, fmt.Errorf("app %s: %w", item.Tags[0], err)
 				} else {
 					if len(item.Tags) > 0 {
 						log.Printf("[INFO] Successfully built image %s", item.Tags[0])

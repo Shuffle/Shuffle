@@ -756,12 +756,6 @@ const AppCreator = (defaultprops) => {
 		try { 
 			if (data.info !== null && data.info !== undefined) {
 				if (data.info.title !== undefined && data.info.title !== null) {
-					if (data.info.title.endsWith(" API")) {
-						data.info.title = data.info.title.substring(0, data.info.title.length - 4)
-					} else if (data.info.title.endsWith("API")) {
-						data.info.title = data.info.title.substring(0, data.info.title.length - 3)
-					}
-
 					if (data.info.title.length > 29) {
 						setName(data.info.title.slice(0, 29));
 					} else {
@@ -2006,7 +2000,7 @@ const AppCreator = (defaultprops) => {
       info: {
         title: name,
         description: description,
-        version: "1.0",
+        version: basedata?.info?.version || "1.0",
         "x-logo": fileBase64,
       },
       servers: [{ url: newBaseUrl }],
@@ -2675,7 +2669,7 @@ const AppCreator = (defaultprops) => {
 			return
         }
 
-        if (response.status !== 200) {
+        if (response.status !== 200 && response.status !== 202) {
         	setErrorCode("An error occurred during validation")
         	//throw new Error("NOT 200 :O")
         }
@@ -2683,6 +2677,14 @@ const AppCreator = (defaultprops) => {
         return response.json();
       })
       .then((responseJson) => {
+        if (responseJson?.pending === true) {
+          setErrorCode("Image built, but runtime update is not confirmed: " + responseJson.reason);
+          toast.warning("App " + responseJson.app_version + " was built and saved. Runtime update is pending: " + responseJson.reason, { autoClose: 15000 });
+          if (window.location.pathname.includes("/new") && responseJson.id) {
+            window.location = `/apps/edit/${responseJson.id}`;
+          }
+          return;
+        }
         if (responseJson?.success !== true) {
 		  if (responseJson?.extra !== undefined && responseJson?.extra !== null) {
 			toast("Failed building: " + responseJson.extra);
@@ -2701,7 +2703,12 @@ const AppCreator = (defaultprops) => {
           } else {
 		  }
         } else {
-          toast.success("Successfully built openapi app! Added job to rebuild it in your hybrid runtime locations (Orborus).");
+          const runtimeConfirmed = responseJson.image_built === true && responseJson.runtime_updated === true;
+          if (!isCloud && !runtimeConfirmed) {
+            toast.warning("App save was accepted, but the backend did not confirm the runtime image. Update the backend and Worker before relying on this build.", { autoClose: 15000 });
+            return;
+          }
+          toast.success(runtimeConfirmed ? "App " + responseJson.app_version + " built and saved. Local runtime image is up to date." : "App saved.");
           if (window.location.pathname.includes("/new")) {
             if (responseJson.id !== undefined && responseJson.id !== null) {
               window.location = `/apps/edit/${responseJson.id}`;

@@ -7,7 +7,6 @@ import (
 
 	//"net/http/pprof"
 
-	"archive/zip"
 	"bufio"
 	"bytes"
 	"context"
@@ -4200,7 +4199,7 @@ func handleSwaggerValidation(body []byte) (shuffle.ParsedOpenApi, error) {
 	return parsed, err
 }
 
-func buildSwaggerApp(resp http.ResponseWriter, body []byte, user shuffle.User, skipEdit bool) {
+func buildSwaggerApp(resp http.ResponseWriter, body []byte, user shuffle.User, skipEdit bool, rebuildTargets ...shuffle.WorkflowApp) {
 	type Test struct {
 		Editing bool   `json:"editing" datastore:"editing"`
 		Id      string `json:"id" datastore:"id"`
@@ -4222,12 +4221,28 @@ func buildSwaggerApp(resp http.ResponseWriter, body []byte, user shuffle.User, s
 	hasher.Write(body)
 	newmd5 := hex.EncodeToString(hasher.Sum(nil))
 
+	buildID := test.Id
+	if len(rebuildTargets) > 0 {
+		buildID = rebuildTargets[0].ID
+	}
+	if buildID == "" {
+		buildID = newmd5
+	}
+	unlock, err := lockOpenAPIBuild(buildID)
+	if err != nil {
+		resp.WriteHeader(http.StatusConflict)
+		json.NewEncoder(resp).Encode(map[string]interface{}{"success": false, "reason": err.Error()})
+		return
+	}
+	defer unlock()
+	var previousApp *shuffle.WorkflowApp
+
 	if test.Editing && len(user.Id) > 0 && skipEdit != true {
 		// Quick verification test
 		ctx := context.Background()
-		app, err := shuffle.GetApp(ctx, test.Id, user, false)
+		app, err := shuffle.GetApp(ctx, test.Id, user, true)
 		if err != nil {
-			log.Printf("[ERROR] Error getting app when editing: %s", app.Name)
+			log.Printf("[ERROR] Error getting app when editing: %s", test.Id)
 			resp.WriteHeader(400)
 			resp.Write([]byte(`{"success": false}`))
 			return
@@ -4244,6 +4259,13 @@ func buildSwaggerApp(resp http.ResponseWriter, body []byte, user shuffle.User, s
 
 		log.Printf("[INFO] %s is EDITING APP WITH ID %s and md5 %s", user.Id, app.ID, newmd5)
 		newmd5 = app.ID
+		previousApp = app
+	}
+	// Saved specs can retain a source app's ID after import. Rebuild only the
+	// target resolved by the activation/download caller, never that embedded ID.
+	if len(rebuildTargets) > 0 {
+		previousApp = &rebuildTargets[0]
+		newmd5 = previousApp.ID
 	}
 
 	// Generate new app integration (bump version)
@@ -4286,6 +4308,61 @@ func buildSwaggerApp(resp http.ResponseWriter, body []byte, user shuffle.User, s
 		log.Printf("[WARNING] Failed building and generating yaml (buildapp): %s", err)
 		resp.WriteHeader(500)
 		resp.Write([]byte(`{"success": false, "reason": "Failed building and parsing yaml"}`))
+		return
+	}
+
+	if previousApp != nil {
+		if len(rebuildTargets) > 0 && previousApp.Name != "" {
+			api.Name = previousApp.Name
+		}
+		previousActions := make([]string, 0, len(previousApp.Actions))
+		actions := make([]string, 0, len(api.Actions))
+		for _, action := range previousApp.Actions {
+			previousActions = append(previousActions, action.Name)
+		}
+		for _, action := range api.Actions {
+			actions = append(actions, action.Name)
+		}
+		api.AppVersion = previousApp.AppVersion
+		if !skipEdit && user.Id != "" {
+			api.AppVersion, err = shuffle.OpenAPIAppVersion(previousApp.AppVersion, previousActions, actions)
+		}
+		if err != nil {
+			resp.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(resp).Encode(map[string]interface{}{"success": false, "reason": err.Error()})
+			return
+		}
+		api.Owner = previousApp.Owner
+		api.ReferenceOrg = previousApp.ReferenceOrg
+		api.Contributors = append([]string(nil), previousApp.Contributors...)
+		api.Created = previousApp.Created
+		api.PrivateID = previousApp.PrivateID
+		api.Public = previousApp.Public
+		api.Sharing = previousApp.Sharing
+		api.SmallImage, api.LargeImage = previousApp.SmallImage, previousApp.LargeImage
+	}
+	api.Versions = shuffle.OpenAPIAppVersions(api, previousApp)
+	api.LoopVersions = nil
+	for _, version := range api.Versions {
+		api.LoopVersions = append(api.LoopVersions, version.Version)
+	}
+	// Persist the app version in the spec so activation and on-demand rebuilds do
+	// not silently regenerate the image as the legacy hardcoded version.
+	var savedSpec map[string]interface{}
+	if err := json.Unmarshal(body, &savedSpec); err != nil {
+		resp.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	info, ok := savedSpec["info"].(map[string]interface{})
+	if !ok {
+		resp.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	info["x-shuffle-app-version"] = api.AppVersion
+	savedSpec["id"] = api.ID
+	body, err = json.Marshal(savedSpec)
+	if err != nil {
+		resp.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 
@@ -4333,7 +4410,7 @@ func buildSwaggerApp(resp http.ResponseWriter, body []byte, user shuffle.User, s
 	identifier := fmt.Sprintf("%s-%s", swagger.Info.Title, newmd5)
 	classname := strings.Replace(identifier, " ", "", -1)
 	classname = strings.Replace(classname, "-", "", -1)
-	parsedCode, err := shuffle.DumpPython(basePath, classname, swagger.Info.Version, pythonfunctions)
+	parsedCode, err := shuffle.DumpPython(basePath, classname, api.AppVersion, pythonfunctions)
 	if err != nil {
 		log.Printf("Failed dumping python: %s", err)
 		resp.WriteHeader(500)
@@ -4351,16 +4428,6 @@ func buildSwaggerApp(resp http.ResponseWriter, body []byte, user shuffle.User, s
 	// 3. Stitch code together from these two + our new app
 	// 4. Zip the folder to cloud storage
 	// 5. Upload as cloud function
-
-	// 1. Upload the API to datastore
-	err = shuffle.DeployAppToDatastore(ctx, api)
-	//func DeployAppToDatastore(ctx context.Context, workflowapp WorkflowApp, bucketName string) error {
-	if err != nil {
-		log.Printf("[ERROR] Failed adding app to db: %s", err)
-		resp.WriteHeader(500)
-		resp.Write([]byte(fmt.Sprintf(`{"success": false, "reason": "Failed adding app to db: %s"}`, err)))
-		return
-	}
 
 	// 2. Get all the required code
 	appbase, staticBaseline, err := shuffle.GetAppbase()
@@ -4415,6 +4482,8 @@ func buildSwaggerApp(resp http.ResponseWriter, body []byte, user shuffle.User, s
 		}
 	}
 
+	// Fail the image build on invalid generated Python, before publishing actions.
+	dockerfileContent = append(dockerfileContent, []byte("\nRUN python -m py_compile /app/app.py\n")...)
 	err = ioutil.WriteFile(dockerfileDestination, dockerfileContent, 0644)
 	if err != nil {
 		log.Printf("[ERROR] Failed to copy Dockerfile to build directory: %s", err)
@@ -4439,146 +4508,114 @@ func buildSwaggerApp(resp http.ResponseWriter, body []byte, user shuffle.User, s
 	versionName := fmt.Sprintf("%s_%s", strings.ToLower(strings.ReplaceAll(api.Name, " ", "-")), api.AppVersion)
 	dockerTags := []string{
 		fmt.Sprintf("%s:%s", baseDockerName, identifier),
-		fmt.Sprintf("%s:%s", baseDockerName, versionName),
+		openAPIBuiltImageTag(api),
 	}
 
-	found := false
-	foundNumber := 0
-	log.Printf("[INFO] Checking for api with ID %s", newmd5)
-	for appCounter, app := range user.PrivateApps {
-		if app.ID == api.ID {
-			found = true
-			foundNumber = appCounter
-			break
-		} else if app.Name == api.Name && app.AppVersion == api.AppVersion {
-			found = true
-			foundNumber = appCounter
-			break
-		} else if app.PrivateID == test.Id && test.Editing {
-			found = true
-			foundNumber = appCounter
-			break
-		}
-	}
-
-	// Updating the user with the new app so that it can easily be retrieved
-	if !found {
-		user.PrivateApps = append(user.PrivateApps, api)
-	} else {
-		user.PrivateApps[foundNumber] = api
-	}
-
-	if len(user.Id) > 0 {
-		err = shuffle.SetUser(ctx, &user, true)
-		if err != nil {
-			log.Printf("[ERROR] Failed adding verification for user %s: %s", user.Username, err)
-			//resp.WriteHeader(500)
-			//resp.Write([]byte(fmt.Sprintf(`{"success": true, "reason": "Failed updating user"}`)))
-			//return
-		}
-	}
-
-	//log.Printf("DO I REACH HERE WHEN SAVING?")
-	parsed := shuffle.ParsedOpenApi{
-		ID:   newmd5,
-		Body: string(body),
-	}
-
-	if !shuffle.ArrayContains(api.Contributors, user.Id) {
+	if user.Id != "" && !shuffle.ArrayContains(api.Contributors, user.Id) {
 		api.Contributors = append(api.Contributors, user.Id)
 	}
-
-	shuffle.SetAppRevision(ctx, api)
-
-	log.Printf("[INFO] API LENGTH FOR %s: %d, ID: %s", api.Name, len(parsed.Body), newmd5)
-	// FIXME: Might cause versioning issues if we re-use the same!!
-	// FIXME: Need a way to track different versions of the same app properly.
-	// Hint: Save API.id somewhere, and use newmd5 to save latest version
-
-	if len(user.Id) > 0 {
-		err = shuffle.SetOpenApiDatastore(ctx, newmd5, parsed)
-		if err != nil {
-			log.Printf("[ERROR] Failed saving app %s to database: %s", newmd5, err)
-			resp.WriteHeader(500)
-			resp.Write([]byte(fmt.Sprintf(`{"success": true, "reason": "%"}`, err)))
-			return
+	imageBuilt, appSaved := false, false
+	err = finishOpenAPIBuild(func() error {
+		if err := buildImage(dockerTags, dockerLocation); err != nil {
+			return err
 		}
-
-		shuffle.SetOpenApiDatastore(ctx, api.ID, parsed)
-	} else {
-		//log.Printf("
-	}
-
-	// Backup every single one
-
-	/*
-		err = increaseStatisticsField(ctx, "total_apps_created", newmd5, 1, user.ActiveOrg.Id)
-		if err != nil {
-			log.Printf("Failed to increase success execution stats: %s", err)
+		if err := verifyOpenAPIBuildImages(ctx, dockerTags); err != nil {
+			return err
 		}
-
-		err = increaseStatisticsField(ctx, "openapi_apps_created", newmd5, 1, user.ActiveOrg.Id)
-		if err != nil {
-			log.Printf("Failed to increase success execution stats: %s", err)
+		imageBuilt = true
+		return nil
+	}, func() error {
+		if user.Id == "" {
+			return nil // A download only rebuilds an already-published app.
 		}
-	*/
-
-	cacheKey := fmt.Sprintf("workflowapps-sorted-100")
-	shuffle.DeleteCache(ctx, cacheKey)
-	cacheKey = fmt.Sprintf("workflowapps-sorted-500")
-	shuffle.DeleteCache(ctx, cacheKey)
-	cacheKey = fmt.Sprintf("workflowapps-sorted-1000")
-	shuffle.DeleteCache(ctx, cacheKey)
-	shuffle.DeleteCache(ctx, fmt.Sprintf("apps_%s", user.Id))
-
-	// Doing this last to ensure we can copy the docker image over
-	// even though builds fail
-	err = buildImage(dockerTags, dockerLocation)
+		if previousApp != nil {
+			if previousApp.AppVersion != api.AppVersion {
+				previousSpec, err := shuffle.GetOpenApiDatastore(ctx, previousApp.ID)
+				if err != nil {
+					return fmt.Errorf("preserve previous app specification: %w", err)
+				}
+				if err := shuffle.SetOpenAPIAppVersion(ctx, *previousApp, previousSpec); err != nil {
+					return err
+				}
+			}
+			if err := shuffle.SetAppRevision(ctx, *previousApp); err != nil {
+				return err
+			}
+		}
+		parsed := shuffle.ParsedOpenApi{ID: api.ID, Body: string(body)}
+		if err := shuffle.SetOpenAPIAppVersion(ctx, api, parsed); err != nil {
+			return err
+		}
+		if err := shuffle.SetOpenApiDatastore(ctx, api.ID, parsed); err != nil {
+			return err
+		}
+		if err := shuffle.DeployAppToDatastore(ctx, api); err != nil {
+			return err
+		}
+		appSaved = true
+		if err := shuffle.SetAppRevision(ctx, api); err != nil {
+			return err
+		}
+		found := false
+		for index, app := range user.PrivateApps {
+			if app.ID == api.ID || (app.Name == api.Name && app.AppVersion == api.AppVersion) {
+				user.PrivateApps[index] = api
+				found = true
+				break
+			}
+		}
+		if !found {
+			user.PrivateApps = append(user.PrivateApps, api)
+		}
+		if err := shuffle.SetUser(ctx, &user, true); err != nil {
+			return err
+		}
+		for _, key := range []string{"workflowapps-sorted-100", "workflowapps-sorted-500", "workflowapps-sorted-1000", "apps_" + user.Id} {
+			shuffle.DeleteCache(ctx, key)
+		}
+		return nil
+	}, func() error {
+		if user.Id == "" {
+			return nil // Do not recursively distribute an on-demand image build.
+		}
+		runtimeCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+		if err := updateOpenAPIRuntime(runtimeCtx, dockerTags[1]); err != nil {
+			return err
+		}
+		if user.ActiveOrg.Id != "" {
+			org, err := shuffle.GetOrg(ctx, user.ActiveOrg.Id)
+			if err != nil {
+				return err
+			}
+			imagenames := []string{versionName}
+			if err := shuffle.DistributeAppToEnvironments(ctx, *org, imagenames); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
-		log.Printf("[ERROR] Docker build error: %s", err)
-		resp.WriteHeader(500)
-		resp.Write([]byte(fmt.Sprintf(`{"success": false, "reason": "Error in Docker build: %s"}`, err)))
+		status := http.StatusInternalServerError
+		var stageErr *openAPIBuildError
+		pending := errors.As(err, &stageErr) && stageErr.stage == "runtime"
+		if pending {
+			status = http.StatusAccepted
+		}
+		log.Printf("[ERROR] OpenAPI app %s: %s", api.ID, err)
+		resp.WriteHeader(status)
+		json.NewEncoder(resp).Encode(map[string]interface{}{
+			"success": false, "id": api.ID, "app_version": api.AppVersion,
+			"image_built": imageBuilt, "app_saved": appSaved,
+			"runtime_updated": false, "pending": pending, "reason": err.Error(),
+		})
 		return
 	}
-
-	if len(user.ActiveOrg.Id) > 0 {
-		org, err := shuffle.GetOrg(ctx, user.ActiveOrg.Id)
-		if err != nil {
-			log.Printf("[ERROR] Failed getting org during image build (%s): %s", user.ActiveOrg.Id, err)
-		} else {
-			log.Printf("[INFO] Successfully uploaded app %s to org %s (2). Validating and distributing image to available environments in org.", api.ID, org.Id)
-
-			imagenames := []string{
-				fmt.Sprintf("%s_%s", api.Name, api.AppVersion),
-				fmt.Sprintf("%s_%s", api.Name, test.Id),
-			}
-
-			err = shuffle.DistributeAppToEnvironments(ctx, *org, imagenames)
-			if err != nil {
-				log.Printf("[ERROR] Failed distributing app to environments: %s", err)
-			}
-		}
-	}
-
-	log.Printf("[DEBUG] Successfully built app %s (%s)", api.Name, api.ID)
-	if len(user.Id) > 0 {
-		resp.WriteHeader(200)
-		resp.Write([]byte(fmt.Sprintf(`{"success": true, "id": "%s"}`, api.ID)))
-	}
-
-	org, err := shuffle.GetOrg(ctx, user.ActiveOrg.Id)
-	if err != nil {
-		log.Printf("[ERROR] Failed getting org during image build (%s): %s", user.ActiveOrg.Id, err)
-	} else {
-		imagenames := []string{
-			fmt.Sprintf("%s_%s", api.Name, api.AppVersion),
-			fmt.Sprintf("%s_%s", api.Name, api.ID),
-		}
-
-		err = shuffle.DistributeAppToEnvironments(ctx, *org, imagenames)
-		if err != nil {
-			log.Printf("[ERROR] Failed distributing app to environments: %s", err)
-		}
+	if user.Id != "" {
+		json.NewEncoder(resp).Encode(map[string]interface{}{
+			"success": true, "id": api.ID, "app_version": api.AppVersion,
+			"image_built": true, "app_saved": true, "runtime_updated": true,
+		})
 	}
 }
 
@@ -6461,60 +6498,74 @@ func handleAppZipUpload(resp http.ResponseWriter, request *http.Request) {
 		return
 	}
 
-	resp.WriteHeader(500)
-	resp.Write([]byte(`{"success": false, "reason": "The upload API is not yet implemented in self-hosted Shuffle. Please explore the app hotloading system: https://shuffler.io/docs/app_creation#uploading-an-app"}`))
-	return
-
-	//https://stackoverflow.com/questions/22964950/http-request-formfile-handle-zip-files
-	request.ParseMultipartForm(32 << 20)
-	f, _, err := request.FormFile("shuffle_file")
+	resp.Header().Set("Content-Type", "application/json")
+	user, err := shuffle.HandleApiAuthentication(resp, request)
 	if err != nil {
-		log.Printf("[ERROR] Couldn't upload file: %s", err)
-		resp.WriteHeader(401)
-		resp.Write([]byte(`{"success": false, "reason": "Failed uploading file. Correct usage is: shuffle_file=@filepath"}`))
+		resp.WriteHeader(http.StatusUnauthorized)
+		json.NewEncoder(resp).Encode(map[string]interface{}{"success": false, "reason": "Authentication required"})
 		return
 	}
-
-	fileSize, err := f.Seek(0, 2) //2 = from end
-	if err != nil {
-		panic(err)
+	if user.Role != "admin" || user.ActiveOrg.Id == "" {
+		resp.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(resp).Encode(map[string]interface{}{"success": false, "reason": "Must be admin to upload executable apps"})
+		return
 	}
-	_, err = f.Seek(0, 0)
-	if err != nil {
-		panic(err)
+	request.Body = http.MaxBytesReader(resp, request.Body, pythonUploadLimit)
+	if err := request.ParseMultipartForm(pythonUploadLimit); err != nil {
+		resp.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(resp).Encode(map[string]interface{}{"success": false, "reason": "Upload a multipart zip under 32 MiB as shuffle_file"})
+		return
 	}
-
-	buf := new(bytes.Buffer)
-	fileSize, err = io.Copy(buf, f)
+	defer request.MultipartForm.RemoveAll()
+	file, _, err := request.FormFile("shuffle_file")
 	if err != nil {
-		panic(err)
+		resp.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(resp).Encode(map[string]interface{}{"success": false, "reason": "Missing shuffle_file zip upload"})
+		return
 	}
-
-	zipdata, err := zip.NewReader(bytes.NewReader(buf.Bytes()), fileSize)
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, pythonUploadLimit+1))
 	if err != nil {
-		panic(err)
+		resp.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(resp).Encode(map[string]interface{}{"success": false, "reason": "Failed reading app zip"})
+		return
 	}
-
-	// https://github.com/alexmullins/zip/blob/master/example_test.go
-	for _, item := range zipdata.File {
-		log.Printf("\n\nName: %s\n\n", item.FileHeader.Name)
-		log.Printf("item: %#v", item)
-
-		rr, err := item.Open()
-		if err != nil {
-			log.Fatal(err)
+	fs, err := readPythonAppArchive(data)
+	if err != nil {
+		resp.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(resp).Encode(map[string]interface{}{"success": false, "reason": err.Error()})
+		return
+	}
+	dir, err := fs.ReadDir("")
+	if err != nil {
+		resp.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(resp).Encode(map[string]interface{}{"success": false, "reason": "Failed reading app archive"})
+		return
+	}
+	pending := map[string]shuffle.WorkflowApp{}
+	_, _, err = iteratePythonApps(request.Context(), fs, dir, "", "", true, false, pending, &user)
+	if err != nil {
+		result := map[string]interface{}{"success": false, "reason": err.Error()}
+		var stage *openAPIBuildError
+		if errors.As(err, &stage) && stage.stage == "runtime" {
+			result["pending"], result["image_built"], result["app_saved"], result["runtime_updated"] = true, true, true, false
+			resp.WriteHeader(http.StatusAccepted)
+		} else if errors.Is(err, errPythonAppOwnership) {
+			resp.WriteHeader(http.StatusForbidden)
+		} else {
+			resp.WriteHeader(http.StatusInternalServerError)
 		}
-
-		_, err = io.Copy(os.Stdout, rr)
-		if err != nil {
-			log.Fatal(err)
-		}
-		rr.Close()
-
+		json.NewEncoder(resp).Encode(result)
+		return
 	}
-
-	resp.WriteHeader(200)
-	resp.Write([]byte("OK"))
+	if len(pending) != 1 {
+		resp.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(resp).Encode(map[string]interface{}{"success": false, "reason": "No valid Python app found in zip"})
+		return
+	}
+	for _, app := range pending {
+		json.NewEncoder(resp).Encode(map[string]interface{}{"success": true, "id": app.ID, "app_version": app.AppVersion, "image_built": true, "app_saved": true, "runtime_updated": true})
+	}
 }
 
 func initHandlers() {
