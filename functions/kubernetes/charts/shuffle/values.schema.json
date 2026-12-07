@@ -2103,6 +2103,11 @@
                     "type": "boolean",
                     "description": "Whether workers are deployed and managed by orborus. When disabled, every worker is expected to be already deployed (see worker.enableHelmDeployment).",
                     "default": true
+                },
+                "backendUrl": {
+                    "type": "string",
+                    "default": "",
+                    "description": "URL Orborus uses to reach the backend. Defaults to shuffle.baseUrl, or the backend service if that is empty."
                 }
             }
         },
