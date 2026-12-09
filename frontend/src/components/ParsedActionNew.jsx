@@ -575,7 +575,7 @@ const ParsedAction = (props) => {
 		}
 
 		// Fix apps with fewer actions
-		if (!(selectedApp?.generated && selectedApp.versions?.length > 1) && selectedApp !== undefined && selectedApp !== null && selectedApp.actions !== undefined && selectedApp.actions !== null && selectedApp.actions.length <= 1 && apps !== undefined && apps !== null && apps.length > 0) {
+		if (!(!isCloud && selectedApp?.generated && selectedApp.versions?.length > 1) && selectedApp !== undefined && selectedApp !== null && selectedApp.actions !== undefined && selectedApp.actions !== null && selectedApp.actions.length <= 1 && apps !== undefined && apps !== null && apps.length > 0) {
 			// 1. Check local storage (?)
 			// 2. Check the "apps" list
 			const foundApp = apps.find(app => app.id === selectedApp.id)
@@ -628,7 +628,7 @@ const ParsedAction = (props) => {
 	activeVersionNode.current = selectedAction.id;
 	const getApp = (appId, setApp, version) => {
 		const requestID = ++appVersionRequest.current;
-		const url = `${globalUrl}/api/v1/apps/${appId}/config?openapi=false${version ? `&version=${encodeURIComponent(version)}` : ""}`;
+		const url = `${globalUrl}/api/v1/apps/${appId}/config?openapi=false${!isCloud && version ? `&version=${encodeURIComponent(version)}` : ""}`;
 		return fetch(url, {
 			headers: {
 				Accept: "application/json",
@@ -639,13 +639,14 @@ const ParsedAction = (props) => {
 				if (response.status === 200) {
 					//toast("Successfully GOT app "+appId)
 				} else {
-					throw new Error("Failed loading the selected app version");
+					if (isCloud) toast.error("Failed getting app. Please try again or contact support@shuffler.io");
+					else throw new Error("Failed loading the selected app version");
 				}
 
 				return response.json();
 			})
 			.then((responseJson) => {
-				if (requestID !== appVersionRequest.current || activeVersionNode.current !== selectedAction.id) return;
+				if (!isCloud && (requestID !== appVersionRequest.current || activeVersionNode.current !== selectedAction.id)) return;
 				console.log("RESPONSE: ", responseJson);
 
 				const parsedapp =
@@ -653,7 +654,7 @@ const ParsedAction = (props) => {
 						? JSON.parse(atob(responseJson.app))
 						: {};
 				console.log("PARSED: ", parsedapp);
-				if (responseJson.success !== true || (version && parsedapp.app_version !== version)) {
+				if (!isCloud && (responseJson.success !== true || (version && parsedapp.app_version !== version))) {
 					throw new Error("The backend did not return the selected app version");
 				}
 				//data = parsedapp.body === undefined ? parsedapp : parsedapp.body
@@ -687,6 +688,25 @@ const ParsedAction = (props) => {
 						(action) =>
 							action.name.toLowerCase() === selectedAction.name.toLowerCase()
 					);
+					if (isCloud) {
+						if (foundAction !== null && foundAction !== undefined) {
+							for (const paramkey of Object.keys(foundAction.parameters)) {
+								const param = foundAction.parameters[paramkey];
+								const foundParam = selectedAction.parameters.find(item => item.name.toLowerCase() === param.name.toLowerCase());
+								if (foundParam !== undefined) foundAction.parameters[paramkey] = foundParam;
+							}
+						} else {
+							toast("Couldn't find action " + selectedAction.name);
+						}
+						selectedAction.errors = [];
+						selectedAction.is_valid = true;
+						selectedAction.parameters = foundAction.parameters;
+						selectedAction.app_id = appId;
+						selectedAction.app_version = parsedapp.app_version;
+						setSelectedAction(selectedAction);
+						setSelectedApp(parsedapp);
+						return;
+					}
 					const parameters = (foundAction?.parameters || []).map(param => {
 						const previous = (selectedAction.parameters || []).find(item => item.name.toLowerCase() === param.name.toLowerCase());
 						return previous ? { ...param, value: previous.value, variant: previous.variant, value_replace: previous.value_replace } : param;
@@ -711,10 +731,10 @@ const ParsedAction = (props) => {
 	};
 
 	useEffect(() => {
-		if (selectedApp?.generated && selectedApp.id === selectedAction.app_id && selectedAction.app_version && selectedApp.app_version !== selectedAction.app_version) {
+		if (!isCloud && selectedApp?.generated && selectedApp.id === selectedAction.app_id && selectedAction.app_version && selectedApp.app_version !== selectedAction.app_version) {
 			getApp(selectedAction.app_id, true, selectedAction.app_version);
 		}
-	}, [selectedAction.id, selectedAction.app_version, selectedApp?.id, selectedApp?.generated, selectedApp?.app_version]);
+	}, [isCloud, selectedAction.id, selectedAction.app_version, selectedApp?.id, selectedApp?.generated, selectedApp?.app_version]);
 
 	const changeDistribution = (data) => {
 		editAuthenticationConfig(data.id, "suborg_distribute")
@@ -2485,7 +2505,14 @@ const ParsedAction = (props) => {
 											)
 
 										if (newversion !== undefined && newversion !== null) {
-											getApp(newversion.id, true, newversion.version)
+											getApp(newversion.id, true, isCloud ? undefined : newversion.version)
+										}
+
+										if (isCloud) {
+											for (const action of workflow.actions) {
+												if (action.app_name === selectedAction.app_name) action.app_version = event.target.value
+											}
+											toast.success("Changed version of all nodes to " + event.target.value)
 										}
 
 										}}

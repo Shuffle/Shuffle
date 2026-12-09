@@ -1420,7 +1420,7 @@ const AngularWorkflow = (defaultprops) => {
     }
 
     // A selected historical OpenAPI definition can legitimately have fewer actions.
-    if (selectedApp?.generated && selectedApp.id === selectedAction.app_id && selectedApp.versions?.length > 1) {
+    if (!isCloud && selectedApp?.generated && selectedApp.id === selectedAction.app_id && selectedApp.versions?.length > 1) {
       return
     }
 
@@ -7010,7 +7010,7 @@ const AngularWorkflow = (defaultprops) => {
         }
         */
 
-        if (curapp?.generated && curaction.app_version && curapp.app_version !== curaction.app_version) {
+        if (!isCloud && curapp?.generated && curaction.app_version && curapp.app_version !== curaction.app_version) {
           try {
             const response = await fetch(`${globalUrl}/api/v1/apps/${curapp.id}/config?openapi=false&version=${encodeURIComponent(curaction.app_version)}`, {
               credentials: "include", headers: workflow.org_id ? { "Org-Id": workflow.org_id } : {},
@@ -7027,7 +7027,7 @@ const AngularWorkflow = (defaultprops) => {
           }
         }
 
-        if (curapp !== undefined && curapp !== null && curapp.id !== undefined && curapp.id !== null && curapp.id.length > 0 && !(curapp.generated && curapp.versions?.length > 1)) {
+        if (curapp !== undefined && curapp !== null && curapp.id !== undefined && curapp.id !== null && curapp.id.length > 0 && !(!isCloud && curapp.generated && curapp.versions?.length > 1)) {
           loadAppConfig(curapp.id, true)
         }
 
@@ -13607,7 +13607,7 @@ const AngularWorkflow = (defaultprops) => {
       return
     }
 
-    if (selectedApp.actions.length === 1 && !(selectedApp.generated && selectedApp.versions?.length > 1)) {
+    if (selectedApp.actions.length === 1 && !(!isCloud && selectedApp.generated && selectedApp.versions?.length > 1)) {
       // Find if there's a new app
       const newApp = apps.find((app) => (app.name === selectedApp.name && app.app_version !== selectedApp.app_version) || app.id == selectedApp.id)
       if (newApp !== undefined && newApp !== null) {
