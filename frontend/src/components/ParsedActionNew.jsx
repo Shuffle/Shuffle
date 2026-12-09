@@ -3793,6 +3793,9 @@ const ParsedAction = (props) => {
 						});
 					}
 					setActiveMainTab("configuration")
+					if (selectedAction?.id) {
+						setActionState(selectedAction.id, { tab: "configuration", userSelectedTab: true }, workflow?.id)
+					}
 				}}
 				style={{
 					marginTop: 25,
