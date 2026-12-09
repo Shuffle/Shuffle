@@ -716,6 +716,7 @@ const ParsedAction = (props) => {
 					const updated = { ...selectedAction, app_id: parsedapp.id, app_version: parsedapp.app_version,
 						name: foundAction ? selectedAction.name : "", parameters, required_body_fields: foundAction?.required_body_fields || [], errors, is_valid: !!foundAction };
 					const index = workflow.actions.findIndex(action => action.id === selectedAction.id);
+					if (updated.app_id !== selectedAction.app_id || updated.app_version !== selectedAction.app_version) setLastSaved?.(false);
 					if (index >= 0) workflow.actions[index] = updated;
 					cy?.getElementById(updated.id)?.data(updated);
 					setWorkflow({ ...workflow, actions: [...workflow.actions] });

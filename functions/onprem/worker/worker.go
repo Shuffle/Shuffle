@@ -5637,9 +5637,13 @@ func handleDownloadImage(resp http.ResponseWriter, request *http.Request) {
 		return
 	}
 
+	// This RPC needs time for the transfer and load; keep the shorter default on other routes.
+	if err := http.NewResponseController(resp).SetWriteDeadline(time.Now().Add(imagedownloadTimeout + 10*time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		http.Error(resp, "Cannot set image transfer deadline", http.StatusInternalServerError)
+		return
+	}
 	if imageBody.ExpectedID != "" {
-		runtimeTag, tagErr := shuffle.DockerImageBuildTag(imageBody.Image, imageBody.ExpectedID)
-		if tagErr != nil {
+		if _, tagErr := shuffle.DockerImageBuildTag(imageBody.Image, imageBody.ExpectedID); tagErr != nil {
 			http.Error(resp, tagErr.Error(), http.StatusBadRequest)
 			return
 		}
@@ -5661,10 +5665,6 @@ func handleDownloadImage(resp http.ResponseWriter, request *http.Request) {
 		if inspectErr != nil || loaded.ID != imageBody.ExpectedID {
 			resp.WriteHeader(http.StatusConflict)
 			json.NewEncoder(resp).Encode(map[string]interface{}{"success": false, "reason": "Downloaded image does not match the new build"})
-			return
-		}
-		if tagErr := client.ImageTag(request.Context(), loaded.ID, runtimeTag); tagErr != nil {
-			http.Error(resp, "Failed tagging verified image", http.StatusBadGateway)
 			return
 		}
 		downloadedImages.Store(imageBody.Image, true)
@@ -5698,47 +5698,29 @@ func handleDownloadImage(resp http.ResponseWriter, request *http.Request) {
 
 	defer client.Close()
 
-	// check if images are already downloaded
-	// Retrieve a list of Docker images
-	listOptions := dockerimage.ListOptions{}
-	images, err := client.ImageList(context.Background(), listOptions)
-	if err != nil {
-		log.Printf("[ERROR] listing images: %s", err)
-		resp.WriteHeader(401)
-		resp.Write([]byte(fmt.Sprintf(`{"success": false, "reason": "%s"}`, err)))
+	if _, _, err := client.ImageInspectWithRaw(request.Context(), imageBody.Image); err == nil {
+		resp.Write([]byte(`{"success": true, "status": "image already present"}`))
+		return
+	} else if !dockerclient.IsErrNotFound(err) {
+		http.Error(resp, "Failed inspecting app image", http.StatusBadGateway)
 		return
 	}
 
-	for _, img := range images {
-		for _, tag := range img.RepoTags {
-			splitTag := strings.Split(tag, ":")
-			baseTag := tag
-			if len(splitTag) > 1 {
-				baseTag = splitTag[1]
-			}
-
-			var possibleNames []string
-			possibleNames = append(possibleNames, fmt.Sprintf("frikky/shuffle:%s", baseTag))
-			possibleNames = append(possibleNames, fmt.Sprintf("registry.hub.docker.com/frikky/shuffle:%s", baseTag))
-
-			if arrayContains(possibleNames, imageBody.Image) {
-				log.Printf("[DEBUG] Image %s already downloaded that has been requested to download", imageBody.Image)
-				resp.WriteHeader(200)
-				resp.Write([]byte(fmt.Sprintf(`{"success": false, "reason": "image already present"}`)))
-				return
-			}
-		}
-	}
-
 	log.Printf("[INFO] Downloading image %s", imageBody.Image)
-	err = shuffle.DownloadDockerImageBackend(&http.Client{Timeout: imagedownloadTimeout}, imageBody.Image)
-	if err == nil {
-		downloadedImages.Store(imageBody.Image, true)
+	if os.Getenv("SHUFFLE_AUTO_IMAGE_DOWNLOAD") == "false" {
+		http.Error(resp, "Image not present; automatic downloads are disabled", http.StatusConflict)
+		return
 	}
+	err = shuffle.DownloadDockerImageBackend(&http.Client{Timeout: imagedownloadTimeout}, imageBody.Image)
+	if err != nil {
+		http.Error(resp, "Failed downloading app image", http.StatusBadGateway)
+		return
+	}
+	downloadedImages.Store(imageBody.Image, true)
 
 	// return success
 	resp.WriteHeader(200)
-	resp.Write([]byte(fmt.Sprintf(`{"success": true, "status": "starting download"}`)))
+	resp.Write([]byte(`{"success": true, "status": "image ready"}`))
 }
 
 func runWebserver(listener net.Listener) {

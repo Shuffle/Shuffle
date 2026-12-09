@@ -754,6 +754,26 @@ const buttonBackground = "linear-gradient(to right, #f86a3e, #f34079)";
     }
   };
 
+  const localPythonApp = !isCloud && appType === 1 && !!app.id && app.generated === false;
+  const canDeletePythonApp = localPythonApp && isLoggedIn && !!userdata?.active_org?.id && userdata.admin === "true" &&
+    ((!!app.owner && app.owner === userdata.id) || (!!app.reference_org && app.reference_org === userdata.active_org?.id) || (!app.owner && !app.reference_org));
+
+  const deletePythonApp = async () => {
+    if (!canDeletePythonApp || !window.confirm(`Delete ${app.name} ${app.app_version}? Workflows using this version will keep their references.`)) return;
+    try {
+      const response = await fetch(`${globalUrl}/api/v1/apps/${encodeURIComponent(app.id)}`, {
+        method: "DELETE", credentials: "include",
+        headers: { "Org-Id": userdata.active_org.id },
+      });
+      const result = await response.json();
+      if (!response.ok || result.success !== true) throw new Error(result.reason || "The app was not deleted");
+      toast.success("App deleted");
+      navigate("/apps");
+    } catch (error) {
+      toast.error(error.message);
+    }
+  };
+
   const activateApp = (action, org_id, multiple_request = false) => {
     if (serverside === true) {
       return
@@ -4481,6 +4501,11 @@ const buttonBackground = "linear-gradient(to right, #f86a3e, #f34079)";
 			  }
             </Button>
           )}
+          {canDeletePythonApp && (
+            <Button variant="outlined" color="error" onClick={deletePythonApp} style={{ height: 40, marginTop: 5 }}>
+              Delete App
+            </Button>
+          )}
 			{appType === 1 ? null : 
   				userdata?.support || userdata?.id === app?.owner || (userdata?.admin === "true" && userdata?.active_org?.id === app?.reference_org) || app?.contributors?.includes(userdata?.id) || creatorProfile?.self === true ?
 				<Tooltip title="Edit App" placement="top">
@@ -4646,7 +4671,7 @@ const buttonBackground = "linear-gradient(to right, #f86a3e, #f34079)";
 									{name}
 								</Typography>
                 <span style={{ marginTop: "auto", marginBottom: "auto" }}>
-                  {(app.public || appType === 0) && app.skipped_build == false ? (
+                  {localPythonApp && !app.public && !app.skipped_build ? null : (app.public || appType === 0) && app.skipped_build == false ? (
                     <Tooltip title="This app is verified" placement="top">
                       <VerifiedUserIcon style={{marginLeft: 10, }} />
                     </Tooltip>

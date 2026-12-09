@@ -18,7 +18,7 @@ import {
 	Collapse,
 	Switch,
 } from '@mui/material';
-import { Context } from '../context/ContextApi.jsx';
+import { Context, isCloud } from '../context/ContextApi.jsx';
 import {getTheme} from '../theme.jsx';
 import Checkbox from '@mui/material/Checkbox';
 import { isMobile } from "react-device-detect"
@@ -111,6 +111,8 @@ const pythonFilters = [
 
 const extensions = []
 const ClassicCodeEditor = (props) => {
+	// On-prem menus need to sit just above the active editor dialog (1310).
+	const editorMenuStyle = { zIndex: isCloud ? 1400 : 1311 };
 	const {
 		cy,
 		workflow,
@@ -2174,7 +2176,7 @@ const ClassicCodeEditor = (props) => {
 												onClose={() => {
 													setAnchorEl(null);
 												}}
-												sx={{ zIndex: 1400, }}
+												sx={editorMenuStyle}
 												MenuListProps={{
 													'aria-labelledby': 'basic-button',
 												}}
@@ -2233,7 +2235,7 @@ const ClassicCodeEditor = (props) => {
 												onClose={() => {
 													setAnchorEl3(null);
 												}}
-												sx={{ zIndex: 1400, }}
+												sx={editorMenuStyle}
 												MenuListProps={{
 													'aria-labelledby': 'basic-button',
 												}}
@@ -2284,7 +2286,7 @@ const ClassicCodeEditor = (props) => {
 													handleMenuClose();
 												}}
 												open={!!menuPosition}
-												sx={{ zIndex: 1400, }}
+												sx={editorMenuStyle}
 												style={{
 													color: "white",
 													marginTop: 2,
@@ -2381,7 +2383,7 @@ const ClassicCodeEditor = (props) => {
 																</div>
 															}
 															parentMenuOpen={!!menuPosition}
-															MenuProps={{ sx: { zIndex: 15001 } }}
+															MenuProps={{ sx: { zIndex: isCloud ? 15001 : 1312 } }}
 															style={{
 																color: "white",
 																minWidth: 250,

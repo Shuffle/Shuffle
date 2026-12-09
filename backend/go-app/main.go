@@ -4236,6 +4236,7 @@ func buildSwaggerApp(resp http.ResponseWriter, body []byte, user shuffle.User, s
 	}
 	defer unlock()
 	var previousApp *shuffle.WorkflowApp
+	var previousSpec shuffle.ParsedOpenApi
 
 	if test.Editing && len(user.Id) > 0 && skipEdit != true {
 		// Quick verification test
@@ -4315,17 +4316,15 @@ func buildSwaggerApp(resp http.ResponseWriter, body []byte, user shuffle.User, s
 		if len(rebuildTargets) > 0 && previousApp.Name != "" {
 			api.Name = previousApp.Name
 		}
-		previousActions := make([]string, 0, len(previousApp.Actions))
-		actions := make([]string, 0, len(api.Actions))
-		for _, action := range previousApp.Actions {
-			previousActions = append(previousActions, action.Name)
-		}
-		for _, action := range api.Actions {
-			actions = append(actions, action.Name)
-		}
 		api.AppVersion = previousApp.AppVersion
-		if !skipEdit && user.Id != "" {
-			api.AppVersion, err = shuffle.OpenAPIAppVersion(previousApp.AppVersion, previousActions, actions)
+		if !skipEdit && user.Id != "" && len(rebuildTargets) == 0 {
+			previousSpec, err = shuffle.GetOpenApiDatastore(ctx, previousApp.ID)
+			if err != nil {
+				resp.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(resp).Encode(map[string]interface{}{"success": false, "reason": "Could not read the previous app specification"})
+				return
+			}
+			api.AppVersion, err = editedOpenAPIVersion(*previousApp, api, []byte(previousSpec.Body), body)
 		}
 		if err != nil {
 			resp.WriteHeader(http.StatusBadRequest)
@@ -4349,7 +4348,9 @@ func buildSwaggerApp(resp http.ResponseWriter, body []byte, user shuffle.User, s
 	// Persist the app version in the spec so activation and on-demand rebuilds do
 	// not silently regenerate the image as the legacy hardcoded version.
 	var savedSpec map[string]interface{}
-	if err := json.Unmarshal(body, &savedSpec); err != nil {
+	specDecoder := json.NewDecoder(bytes.NewReader(body))
+	specDecoder.UseNumber()
+	if err := specDecoder.Decode(&savedSpec); err != nil {
 		resp.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -4530,10 +4531,6 @@ func buildSwaggerApp(resp http.ResponseWriter, body []byte, user shuffle.User, s
 		}
 		if previousApp != nil {
 			if previousApp.AppVersion != api.AppVersion {
-				previousSpec, err := shuffle.GetOpenApiDatastore(ctx, previousApp.ID)
-				if err != nil {
-					return fmt.Errorf("preserve previous app specification: %w", err)
-				}
 				if err := shuffle.SetOpenAPIAppVersion(ctx, *previousApp, previousSpec); err != nil {
 					return err
 				}
@@ -4578,7 +4575,7 @@ func buildSwaggerApp(resp http.ResponseWriter, body []byte, user shuffle.User, s
 		if user.Id == "" {
 			return nil // Do not recursively distribute an on-demand image build.
 		}
-		runtimeCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		runtimeCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 		defer cancel()
 		if err := updateOpenAPIRuntime(runtimeCtx, dockerTags[1]); err != nil {
 			return err
@@ -6548,7 +6545,11 @@ func handleAppZipUpload(resp http.ResponseWriter, request *http.Request) {
 		result := map[string]interface{}{"success": false, "reason": err.Error()}
 		var stage *openAPIBuildError
 		if errors.As(err, &stage) && stage.stage == "runtime" {
+			log.Printf("[WARNING] Python app upload saved but runtime rollout is unconfirmed: %v", err)
 			result["pending"], result["image_built"], result["app_saved"], result["runtime_updated"] = true, true, true, false
+			for _, app := range pending {
+				result["id"], result["app_version"] = app.ID, app.AppVersion
+			}
 			resp.WriteHeader(http.StatusAccepted)
 		} else if errors.Is(err, errPythonAppOwnership) {
 			resp.WriteHeader(http.StatusForbidden)
@@ -6683,7 +6684,7 @@ func initHandlers() {
 	r.HandleFunc("/api/v1/singul", singul.RunCategoryAction).Methods("POST", "OPTIONS")
 	r.HandleFunc("/api/v1/apps/upload", handleAppZipUpload).Methods("POST", "OPTIONS")
 	r.HandleFunc("/api/v1/apps/{appId}/activate", activateWorkflowAppDocker).Methods("GET", "OPTIONS")
-	r.HandleFunc("/api/v1/apps/{appId}/deactivate", activateWorkflowAppDocker).Methods("GET", "OPTIONS")
+	r.HandleFunc("/api/v1/apps/{appId}/deactivate", shuffle.ActivateWorkflowApp).Methods("GET", "OPTIONS")
 	r.HandleFunc("/api/v1/apps/{appId}/distribute", activateWorkflowAppDocker).Methods("GET", "OPTIONS")
 	r.HandleFunc("/api/v1/apps/frameworkConfiguration", shuffle.GetFrameworkConfiguration).Methods("GET", "OPTIONS")
 	r.HandleFunc("/api/v1/apps/frameworkConfiguration", shuffle.SetFrameworkConfiguration).Methods("POST", "OPTIONS")

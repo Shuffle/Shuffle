@@ -2908,12 +2908,72 @@ func pythonAppSourceHash(fs billy.Filesystem, folder string) (string, error) {
 	return md5sum(data.Bytes()), nil
 }
 
-func installPythonApp(ctx context.Context, fs billy.Filesystem, build shuffle.BuildLaterStruct, app shuffle.WorkflowApp) error {
-	unlock, err := lockOpenAPIBuild("python-" + md5sum([]byte(build.Tags[0])))
+// A declared version is the first candidate. Never replace different source at an occupied tag.
+func resolvePythonRelease(app *shuffle.WorkflowApp, catalog []shuffle.WorkflowApp, uploader *shuffle.User) (bool, error) {
+	byTag := make(map[string]shuffle.WorkflowApp, len(catalog))
+	for _, saved := range catalog {
+		tag := openAPIBuiltImageTag(saved)
+		if other, ok := byTag[tag]; ok && other.ID != saved.ID {
+			// An ambiguous tag cannot safely be reused by either app.
+			saved.Name = ""
+		}
+		byTag[tag] = saved
+	}
+	for {
+		saved, exists := byTag[openAPIBuiltImageTag(*app)]
+		if !exists {
+			return false, nil
+		}
+		if saved.Name != app.Name {
+			return false, fmt.Errorf("image tag conflicts with another app name")
+		}
+		if uploader != nil && ((saved.ReferenceOrg != "" && saved.ReferenceOrg != uploader.ActiveOrg.Id) || (saved.Owner != "" && saved.Owner != uploader.Id && saved.ReferenceOrg != uploader.ActiveOrg.Id)) {
+			return false, errPythonAppOwnership
+		}
+		if saved.Generated {
+			return false, fmt.Errorf("cannot replace an OpenAPI app with a Python upload")
+		}
+		if saved.Owner != "" || saved.ReferenceOrg != "" {
+			app.Owner, app.ReferenceOrg = saved.Owner, saved.ReferenceOrg
+		}
+		if app.Hash != "" && saved.Hash == app.Hash {
+			app.ID, app.Created = saved.ID, saved.Created
+			return true, nil
+		}
+		next, err := nextAppPatchVersion(app.AppVersion)
+		if err != nil {
+			return false, err
+		}
+		app.AppVersion = next
+	}
+}
+
+func installPythonApp(ctx context.Context, fs billy.Filesystem, build *shuffle.BuildLaterStruct, pending map[string]shuffle.WorkflowApp, uploader *shuffle.User, force bool) error {
+	app := pending[build.Id]
+	unlock, err := lockOpenAPIBuild("python-" + md5sum([]byte(strings.ToLower(strings.ReplaceAll(app.Name, " ", "-")))))
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	// Choose and publish under the same lock so concurrent uploads cannot both use the next patch.
+	_ = shuffle.DeleteCache(ctx, "workflowapp_appname_"+app.Name)
+	catalog, err := shuffle.FindWorkflowAppByName(ctx, app.Name)
+	if err != nil {
+		return err
+	}
+	if len(catalog) >= 1000 {
+		return fmt.Errorf("too many matching apps to safely allocate a version for %q", app.Name)
+	}
+	retry, err := resolvePythonRelease(&app, catalog, uploader)
+	if err != nil {
+		return err
+	}
+	delete(pending, build.Id)
+	build.Id, build.Tags = app.ID, []string{openAPIBuiltImageTag(app)}
+	pending[app.ID] = app
+	if retry && !force {
+		return nil
+	}
 	return finishOpenAPIBuild(func() error {
 		if err := buildImageMemory(fs, build.Tags, build.Extra, false); err != nil {
 			return err
@@ -2926,14 +2986,15 @@ func installPythonApp(ctx context.Context, fs billy.Filesystem, build shuffle.Bu
 		invalidatePythonApps(ctx, app)
 		return nil
 	}, func() error {
-		rolloutCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+		// Publication is durable. A disconnected uploader must not cancel its rollout.
+		rolloutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
 		defer cancel()
 		return updateOpenAPIRuntime(rolloutCtx, build.Tags[0])
 	})
 }
 
 func invalidatePythonApps(ctx context.Context, app shuffle.WorkflowApp) {
-	for _, key := range []string{"workflowapps-sorted", "workflowapps-sorted-0", "workflowapps-sorted-100", "workflowapps-sorted-500", "workflowapps-sorted-1000", "all_apps", "apps_" + app.Owner, "apps_" + app.ReferenceOrg} {
+	for _, key := range []string{"workflowapp_appname_" + app.Name, "workflowapps-sorted", "workflowapps-sorted-0", "workflowapps-sorted-100", "workflowapps-sorted-500", "workflowapps-sorted-1000", "all_apps", "apps_" + app.Owner, "apps_" + app.ReferenceOrg} {
 		_ = shuffle.DeleteCache(ctx, key)
 	}
 }
@@ -2945,8 +3006,6 @@ func IterateAppGithubFolders(ctx context.Context, fs billy.Filesystem, dir []os.
 
 func iteratePythonApps(ctx context.Context, fs billy.Filesystem, dir []os.FileInfo, extra string, onlyname string, forceUpdate, duringStartup bool, pending map[string]shuffle.WorkflowApp, uploader *shuffle.User) ([]shuffle.BuildLaterStruct, []shuffle.BuildLaterStruct, error) {
 	var err error
-
-	allapps := []shuffle.WorkflowApp{}
 
 	// These are slow apps to build with some funky mechanisms
 	reservedNames := []string{
@@ -3118,53 +3177,10 @@ func iteratePythonApps(ctx context.Context, fs billy.Filesystem, dir []os.FileIn
 					fmt.Sprintf("%s:%s_%s", baseDockerName, strings.ToLower(newName), workflowapp.AppVersion),
 				}
 
-				if len(allapps) == 0 {
-					// A rebuild must not choose an identity from a stale per-process app list.
-					if forceUpdate { _ = shuffle.DeleteCache(ctx, "workflowapps-sorted-0") }
-					allapps, err = shuffle.GetAllWorkflowApps(ctx, 0, 0)
-					if err != nil {
-						log.Printf("[WARNING] Failed getting apps to verify: %s", err)
-						return buildLaterFirst, buildLaterList, err
-					}
-				}
-
-				// Make an option to override existing apps?
-				//Hash string `json:"hash" datastore:"hash" yaml:"hash"` // api.yaml+dockerfile+src/app.py for apps
-				workflowapp.ID = ""
+				workflowapp.ID = uuid.NewV4().String()
+				workflowapp.Created = 0
 				if uploader != nil {
 					workflowapp.Owner, workflowapp.ReferenceOrg = uploader.Id, uploader.ActiveOrg.Id
-				}
-				skip := false
-				for _, app := range allapps {
-					if app.Name != workflowapp.Name && openAPIBuiltImageTag(app) == tags[0] {
-						return buildLaterFirst, buildLaterList, fmt.Errorf("image tag conflicts with another app name")
-					}
-					if app.Name == workflowapp.Name && app.AppVersion == workflowapp.AppVersion {
-						if uploader != nil && ((app.ReferenceOrg != "" && app.ReferenceOrg != uploader.ActiveOrg.Id) || (app.Owner != "" && app.Owner != uploader.Id && app.ReferenceOrg != uploader.ActiveOrg.Id)) {
-							return buildLaterFirst, buildLaterList, errPythonAppOwnership
-						}
-						if app.Generated {
-							return buildLaterFirst, buildLaterList, fmt.Errorf("cannot replace an OpenAPI app with a Python upload")
-						}
-						workflowapp.ID, workflowapp.Created = app.ID, app.Created
-						workflowapp.Owner, workflowapp.ReferenceOrg = app.Owner, app.ReferenceOrg
-						if uploader != nil && workflowapp.Owner == "" && workflowapp.ReferenceOrg == "" {
-							workflowapp.Owner, workflowapp.ReferenceOrg = uploader.Id, uploader.ActiveOrg.Id
-						}
-						// FIXME: Check if there's a new APP_SDK as well.
-						// Skip this check if app_sdk is new.
-						if app.Hash == md5 && app.Hash != "" && !forceUpdate {
-							skip = true
-							break
-						}
-
-						//log.Printf("Overriding app %s:%s as it exists but has different hash.", app.Name, app.AppVersion)
-						break
-					}
-				}
-
-				if skip && !forceUpdate {
-					continue
 				}
 
 				// Fixes (appends) authentication parameters if they're required
@@ -3221,9 +3237,6 @@ func iteratePythonApps(ctx context.Context, fs billy.Filesystem, dir []os.FileIn
 					return buildLaterFirst, buildLaterList, err
 				}
 
-				if workflowapp.ID == "" {
-					workflowapp.ID = uuid.NewV4().String()
-				}
 				workflowapp.IsValid = true
 				workflowapp.Verified = true
 				workflowapp.Sharing = true
@@ -3313,18 +3326,19 @@ func iteratePythonApps(ctx context.Context, fs billy.Filesystem, dir []os.FileIn
 	}
 
 	// Prepend newSortedList to buildLaterFirst
-	handledImages := []string{}
+	handledBuilds := make(map[string]bool)
 	buildLaterFirst = append(newSortedList, buildLaterFirst...)
 	if len(extra) == 0 {
 		log.Printf("[INFO] Starting build of %d containers (FIRST)", len(buildLaterFirst))
-		for _, item := range buildLaterFirst {
+		for i := range buildLaterFirst {
+			item := &buildLaterFirst[i]
 
-			if len(item.Tags) > 0 && shuffle.ArrayContains(handledImages, item.Tags[0]) {
+			if handledBuilds[item.Id] {
 				continue
 			}
 
-			handledImages = append(handledImages, item.Tags[0])
-			err = installPythonApp(ctx, fs, item, pending[item.Id])
+			handledBuilds[item.Id] = true
+			err = installPythonApp(ctx, fs, item, pending, uploader, forceUpdate)
 
 			if err != nil {
 				return buildLaterFirst, buildLaterList, fmt.Errorf("app %s: %w", item.Tags[0], err)
@@ -3340,14 +3354,15 @@ func iteratePythonApps(ctx context.Context, fs billy.Filesystem, dir []os.FileIn
 
 		if len(buildLaterList) > 0 {
 			log.Printf("[INFO] Starting build of %d skipped docker images", len(buildLaterList))
-			for _, item := range buildLaterList {
-				if len(item.Tags) > 0 && shuffle.ArrayContains(handledImages, item.Tags[0]) {
+			for i := range buildLaterList {
+				item := &buildLaterList[i]
+				if handledBuilds[item.Id] {
 					continue
 				}
 
-				handledImages = append(handledImages, item.Tags[0])
+				handledBuilds[item.Id] = true
 
-				err = installPythonApp(ctx, fs, item, pending[item.Id])
+				err = installPythonApp(ctx, fs, item, pending, uploader, forceUpdate)
 				if err != nil {
 					return buildLaterFirst, buildLaterList, fmt.Errorf("app %s: %w", item.Tags[0], err)
 				} else {

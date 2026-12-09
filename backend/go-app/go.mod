@@ -12,6 +12,7 @@ go 1.25.0
 require (
 	cloud.google.com/go/datastore v1.26.0
 	cloud.google.com/go/storage v1.62.1
+	github.com/Masterminds/semver v1.5.0
 	github.com/basgys/goxml2json v1.1.0
 	github.com/bradfitz/gomemcache v0.0.0-20250403215159-8d39553ac7cf
 	github.com/carlescere/scheduler v0.0.0-20170109141437-ee74d2f83d82
@@ -26,7 +27,7 @@ require (
 	github.com/h2non/filetype v1.1.3
 	github.com/satori/go.uuid v1.2.0
 	github.com/shuffle/opensearch-go/v4 v4.0.0
-	github.com/shuffle/shuffle-shared v1.3.46-memcache
+	github.com/shuffle/shuffle-shared v1.3.47-memcache
 	github.com/shuffle/singul v0.0.38
 	golang.org/x/crypto v0.53.0
 	gopkg.in/yaml.v3 v3.0.1
@@ -52,7 +53,6 @@ require (
 	github.com/GoogleCloudPlatform/opentelemetry-operations-go/detectors/gcp v1.33.0 // indirect
 	github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/metric v0.56.0 // indirect
 	github.com/GoogleCloudPlatform/opentelemetry-operations-go/internal/resourcemapping v0.56.0 // indirect
-	github.com/Masterminds/semver v1.5.0 // indirect
 	github.com/MicahParks/keyfunc v1.9.0 // indirect
 	github.com/Microsoft/go-winio v0.6.2 // indirect
 	github.com/ProtonMail/go-crypto v1.1.6 // indirect

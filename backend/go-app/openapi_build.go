@@ -7,13 +7,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Masterminds/semver"
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/swarm"
@@ -23,8 +26,59 @@ import (
 
 var openAPIBuildLocks sync.Map
 
+const appImageIDLabel = "io.shuffler.app-image-id"
+
 func openAPIBuiltImageTag(app shuffle.WorkflowApp) string {
 	return fmt.Sprintf("%s:%s_%s", baseDockerName, strings.ToLower(strings.ReplaceAll(app.Name, " ", "-")), app.AppVersion)
+}
+
+func editedOpenAPIVersion(previous, current shuffle.WorkflowApp, stored, incoming []byte) (string, error) {
+	normalize := func(body []byte) (map[string]interface{}, error) {
+		var spec map[string]interface{}
+		decoder := json.NewDecoder(bytes.NewReader(body))
+		decoder.UseNumber()
+		if err := decoder.Decode(&spec); err != nil {
+			return nil, err
+		}
+		delete(spec, "id")
+		delete(spec, "editing")
+		if info, ok := spec["info"].(map[string]interface{}); ok {
+			delete(info, "x-shuffle-app-version")
+		}
+		return spec, nil
+	}
+	oldSpec, err := normalize(stored)
+	if err != nil {
+		return "", fmt.Errorf("read saved specification: %w", err)
+	}
+	newSpec, err := normalize(incoming)
+	if err != nil {
+		return "", err
+	}
+	if reflect.DeepEqual(oldSpec, newSpec) {
+		return previous.AppVersion, nil
+	}
+	names := func(app shuffle.WorkflowApp) []string {
+		var result []string
+		for _, action := range app.Actions {
+			result = append(result, action.Name)
+		}
+		return result
+	}
+	version, err := shuffle.OpenAPIAppVersion(previous.AppVersion, names(previous), names(current))
+	if err != nil || version != previous.AppVersion {
+		return version, err
+	}
+	return nextAppPatchVersion(version)
+}
+
+func nextAppPatchVersion(version string) (string, error) {
+	v, err := semver.NewVersion(version)
+	if err != nil || v.Patch() == math.MaxInt64 {
+		return "", fmt.Errorf("cannot increment app version %q", version)
+	}
+	next := v.IncPatch()
+	return next.String(), nil
 }
 
 func remoteOpenAPIRebuildTarget(id, encoded string) (shuffle.WorkflowApp, error) {
@@ -176,11 +230,7 @@ func updateOpenAPIRuntime(ctx context.Context, image string) error {
 	if err != nil {
 		return err
 	}
-	runtimeTag, err := shuffle.DockerImageBuildTag(image, built.ID)
-	if err != nil {
-		return err
-	}
-	if err := client.ImageTag(ctx, built.ID, runtimeTag); err != nil {
+	if _, err := shuffle.DockerImageBuildTag(image, built.ID); err != nil { // validate only, never create the alias
 		return err
 	}
 	nodes, err := client.NodeList(ctx, types.NodeListOptions{})
@@ -215,7 +265,7 @@ func updateOpenAPIRuntime(ctx context.Context, image string) error {
 			}
 		}
 	}
-	httpClient := &http.Client{Timeout: 90 * time.Second}
+	httpClient := &http.Client{Timeout: 5*time.Minute + 15*time.Second}
 	for _, node := range nodes {
 		if node.Status.State != swarm.NodeStateReady || node.Spec.Availability != swarm.NodeAvailabilityActive || node.ID == info.Swarm.NodeID {
 			continue
@@ -243,9 +293,13 @@ func updateOpenAPIRuntime(ctx context.Context, image string) error {
 		if currentImage != image && service.Spec.Name != serviceName {
 			continue
 		}
-		if container.Image != runtimeTag {
+		if container.Image != image || container.Labels[appImageIDLabel] != built.ID {
 			spec := service.Spec
-			spec.TaskTemplate.ContainerSpec.Image = runtimeTag
+			container.Image = image
+			if container.Labels == nil {
+				container.Labels = make(map[string]string)
+			}
+			container.Labels[appImageIDLabel] = built.ID
 			if spec.UpdateConfig == nil {
 				spec.UpdateConfig = &swarm.UpdateConfig{Parallelism: 1}
 			}
@@ -254,14 +308,14 @@ func updateOpenAPIRuntime(ctx context.Context, image string) error {
 				return err
 			}
 		}
-		if err := waitOpenAPIServiceImage(ctx, client, service, runtimeTag); err != nil {
+		if err := waitOpenAPIServiceImage(ctx, client, service, image, built.ID); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func waitOpenAPIServiceImage(ctx context.Context, client *dockerclient.Client, service swarm.Service, image string) error {
+func waitOpenAPIServiceImage(ctx context.Context, client *dockerclient.Client, service swarm.Service, image, imageID string) error {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -277,7 +331,7 @@ func waitOpenAPIServiceImage(ctx context.Context, client *dockerclient.Client, s
 			if task.Status.State != swarm.TaskStateRunning {
 				continue
 			}
-			if task.Spec.ContainerSpec == nil || task.Spec.ContainerSpec.Image != image {
+			if task.Spec.ContainerSpec == nil || task.Spec.ContainerSpec.Image != image || task.Spec.ContainerSpec.Labels[appImageIDLabel] != imageID {
 				outdated = true
 			} else if task.DesiredState == swarm.TaskStateRunning {
 				ready++

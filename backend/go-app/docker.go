@@ -21,7 +21,6 @@ import (
 	"github.com/docker/docker/api/types"
 	//"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/image"
-	newdockerclient "github.com/fsouza/go-dockerclient"
 	"github.com/go-git/go-billy/v5"
 
 	//network "github.com/docker/docker/api/types/network"
@@ -275,21 +274,7 @@ func buildImageMemory(fs billy.Filesystem, tags []string, dockerfileFolder strin
 	if imageBuildResponse.Body == nil { return errors.New("Docker returned no build result") }
 	if !downloadIfFail {
 		defer imageBuildResponse.Body.Close()
-		decoder := json.NewDecoder(imageBuildResponse.Body)
-		for {
-			var message struct {
-				Stream string `json:"stream"`
-				Error string `json:"error"`
-				ErrorDetail struct { Message string `json:"message"` } `json:"errorDetail"`
-			}
-			if err := decoder.Decode(&message); err != nil {
-				if err == io.EOF { return nil }
-				return fmt.Errorf("read Docker build result: %w", err)
-			}
-			if message.Error != "" { return fmt.Errorf("Docker image build failed: %s", message.Error) }
-			if message.ErrorDetail.Message != "" { return fmt.Errorf("Docker image build failed: %s", message.ErrorDetail.Message) }
-			if message.Stream != "" { log.Printf("[INFO] Docker build: %s", message.Stream) }
-		}
+		return readDockerBuildResult(imageBuildResponse.Body)
 	}
 
 	//log.Printf("RESPONSE: %#v", imageBuildResponse)
@@ -633,20 +618,52 @@ func buildImage(tags []string, dockerfileLocation string) error {
 		return err
 	}
 
-	// Read the STDOUT from the build process
+	if imageBuildResponse.Body == nil {
+		return errors.New("Docker returned no build result")
+	}
 	defer imageBuildResponse.Body.Close()
-	buildBuf := new(strings.Builder)
-	_, err = io.Copy(buildBuf, imageBuildResponse.Body)
-	if err != nil {
-		return err
-	} else {
-		if strings.Contains(buildBuf.String(), "errorDetail") {
-			log.Printf("[ERROR] Docker build:\n%s\nERROR ABOVE: Trying to pull tags from: %s", buildBuf.String(), strings.Join(tags, "\n"))
-			return errors.New(fmt.Sprintf("Failed building %s. Check backend logs for details. Most likely means you have an old version of Docker.", strings.Join(tags, ",")))
+	return readDockerBuildResult(imageBuildResponse.Body)
+}
+
+func readDockerBuildResult(body io.Reader) error {
+	decoder := json.NewDecoder(body)
+	missingPackage := ""
+	completed := false
+	for {
+		var message struct {
+			Stream      string
+			Error       string
+			ErrorDetail struct{ Message string }
+			Aux         struct{ ID string }
+		}
+		if err := decoder.Decode(&message); err != nil {
+			if err == io.EOF {
+				if !completed {
+					return errors.New("Docker build stream ended without confirming a built image")
+				}
+				return nil
+			}
+			return fmt.Errorf("read Docker build result: %w", err)
+		}
+		if message.Error == "" {
+			message.Error = message.ErrorDetail.Message
+		}
+		if message.Error != "" {
+			if missingPackage != "" {
+				return fmt.Errorf("Docker image build failed: no matching distribution found for %s", missingPackage)
+			}
+			return fmt.Errorf("Docker image build failed: %s", message.Error)
+		}
+		completed = completed || message.Aux.ID != "" || strings.HasPrefix(message.Stream, "Successfully built ")
+		if message.Stream != "" {
+			log.Printf("[INFO] Docker build: %s", message.Stream)
+			if _, tail, found := strings.Cut(message.Stream, "No matching distribution found for "); found {
+				if fields := strings.Fields(tail); len(fields) > 0 && strings.Trim(fields[0], "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-=") == "" {
+					missingPackage = fields[0]
+				}
+			}
 		}
 	}
-
-	return nil
 }
 
 // Checks if an image exists
@@ -753,17 +770,7 @@ func getDockerImage(resp http.ResponseWriter, request *http.Request) {
 		return
 	}
 
-	img := image.Summary{}
-	img2 := image.Summary{}
-	tagFound := ""
-	tagFound2 := ""
-
-	// Old way of doing it
-	//alternativeNameSplit := strings.Split(version.Name, "/")
-	//alternativeName := version.Name
-	//if len(alternativeNameSplit) == 3 {
-	//	alternativeName = strings.Join(alternativeNameSplit[1:3], "/")
-	//}
+	defer dockercli.Close()
 
 	appname, baseAppname, appnameSplit2, err := shuffle.GetAppNameSplit(version)
 	if err != nil {
@@ -784,166 +791,136 @@ func getDockerImage(resp http.ResponseWriter, request *http.Request) {
 	log.Printf("[INFO] Trying to download image: '%s'. Appname: '%s'. BaseAppname: '%s', Split2: %s", version.Name, appname, baseAppname, appnameSplit2)
 
 	alternativeName := appname
-	ctx := context.Background()
+	ctx := request.Context()
 	images, err := dockercli.ImageList(ctx, image.ListOptions{
 		All: true,
 	})
 
-	for _, image := range images {
-		for _, tag := range image.RepoTags {
-			if strings.Contains(tag, "<none>") {
-				continue
-			}
-
-			if strings.ToLower(tag) == strings.ToLower(version.Name) {
-				img = image
+	if err != nil {
+		http.Error(resp, "Couldn't list local images", http.StatusBadGateway)
+		return
+	}
+	tagFound := ""
+	for _, local := range images {
+		for _, tag := range local.RepoTags {
+			if strings.EqualFold(tag, version.Name) || (tagFound == "" && (strings.EqualFold(tag, alternativeName) || strings.EqualFold(tag, alternativeName+":latest"))) {
 				tagFound = tag
-				break
-			}
-
-			if strings.ToLower(tag) == strings.ToLower(alternativeName) {
-				img2 = image
-				tagFound2 = tag
 			}
 		}
 	}
-
-	pullOptions := image.PullOptions{}
-	if len(img.ID) == 0 {
-		_, err := dockercli.ImagePull(context.Background(), version.Name, pullOptions)
-		if err == nil {
-			tagFound = version.Name
-			img.ID = version.Name
-			img2.ID = version.Name
-
-			dockercli.ImageTag(ctx, version.Name, alternativeName)
-		}
-	}
-
-	if len(img2.ID) == 0 {
-		_, err := dockercli.ImagePull(context.Background(), alternativeName, pullOptions)
-		if err == nil {
-			tagFound = alternativeName
-			img.ID = alternativeName
-			img2.ID = alternativeName
-
-			dockercli.ImageTag(ctx, alternativeName, version.Name)
-		}
-	}
-
-	// REBUILDS THE APP
-	if len(img.ID) == 0 {
-		if len(img2.ID) == 0 {
-			workflowapps, err := shuffle.GetAllWorkflowApps(ctx, 0, 0)
-			log.Printf("[INFO] Getting workflowapps for a rebuild. Got %d with err %#v", len(workflowapps), err)
-			if err == nil {
-				imageName := ""
-				imageVersion := ""
-				newNameSplit := strings.Split(version.Name, ":")
-				if len(newNameSplit) == 2 {
-					//log.Printf("[DEBUG] Found name %#v", newNameSplit)
-
-					findVersionSplit := strings.Split(newNameSplit[1], "_")
-					//log.Printf("[DEBUG] Found another split %#v", findVersionSplit)
-					if len(findVersionSplit) == 2 {
-						imageVersion = findVersionSplit[len(findVersionSplit)-1]
-						imageName = findVersionSplit[0]
-					} else if len(findVersionSplit) >= 2 {
-						imageVersion = findVersionSplit[len(findVersionSplit)-1]
-						imageName = strings.Join(findVersionSplit[0:len(findVersionSplit)-1], "_")
-					} else {
-						log.Printf("[DEBUG] Couldn't parse appname & version for %#v", findVersionSplit)
-					}
-				}
-
-				if len(imageName) > 0 && len(imageVersion) > 0 {
-					foundApp := shuffle.WorkflowApp{}
-					foundSpecID := ""
-					imageName = strings.ToLower(imageName)
-					imageVersion = strings.ToLower(imageVersion)
-					log.Printf("[DEBUG] Docker Looking for appname %s with version %s", imageName, imageVersion)
-
-					for _, app := range workflowapps {
-						if strings.ToLower(strings.Replace(app.Name, " ", "_", -1)) == imageName {
-							if app.Generated {
-								selected, versionErr := shuffle.GetOpenAPIAppVersion(ctx, app, imageVersion)
-								if versionErr != nil {
-									continue
-								}
-								log.Printf("[DEBUG] Found matching app %s:%s - %s", imageName, imageVersion, app.ID)
-								foundApp = selected
-								foundSpecID = app.ID
-								if imageVersion != app.AppVersion {
-									foundSpecID = shuffle.OpenAPIAppVersionID(app.ID, imageVersion)
-								}
-								break
-							} else {
-								log.Printf("[WARNING] Trying to rebuild app that isn't generated - not allowed. Looking further.")
-							}
-
-							//break
-						}
-					}
-
-					if len(foundApp.ID) > 0 {
-						openApiApp, err := shuffle.GetOpenApiDatastore(ctx, foundSpecID)
-						if err != nil {
-							log.Printf("[ERROR] Failed getting OpenAPI app %s to database: %s", foundApp.ID, err)
-						} else {
-							log.Printf("[DEBUG] Found OpenAPI app for %s as generated - now building!", version.Name)
-							user := shuffle.User{}
-
-							rebuild := httptest.NewRecorder()
-							buildSwaggerApp(rebuild, []byte(openApiApp.Body), user, false, foundApp)
-							if rebuild.Code != http.StatusOK {
-								resp.WriteHeader(rebuild.Code)
-								resp.Write(rebuild.Body.Bytes())
-								return
-							}
-							tagFound = openAPIBuiltImageTag(foundApp)
-						}
-					}
-				}
-			} else {
-				log.Printf("[WARNING] Couldn't find an image with registry name %s and %s", version.Name, alternativeName)
-				resp.WriteHeader(401)
-				resp.Write([]byte(fmt.Sprintf(`{"success": false, "message": "Couldn't find image %s"}`, version.Name)))
+	if tagFound == "" {
+		for _, candidate := range []struct{ name, alias string }{{version.Name, alternativeName}, {alternativeName, version.Name}} {
+			if ctx.Err() != nil {
 				return
 			}
-		}
-
-		if len(tagFound) == 0 && len(tagFound2) > 0 {
-			img = img2
-			tagFound = tagFound2
+			pull, err := dockercli.ImagePull(ctx, candidate.name, image.PullOptions{})
+			if err != nil {
+				continue
+			}
+			_, err = io.Copy(io.Discard, pull)
+			pull.Close()
+			if err == nil {
+				if _, _, err := dockercli.ImageInspectWithRaw(ctx, candidate.name); err == nil {
+					tagFound = candidate.name
+					if err := dockercli.ImageTag(ctx, candidate.name, candidate.alias); err != nil {
+						log.Printf("[WARNING] Could not add local alias for %s: %s", candidate.name, err)
+					}
+					break
+				}
+			}
 		}
 	}
+	if tagFound == "" && ctx.Err() == nil {
+		workflowapps, err := shuffle.GetAllWorkflowApps(ctx, 0, 0)
+		log.Printf("[INFO] Getting workflowapps for a rebuild. Got %d with err %#v", len(workflowapps), err)
+		if err == nil {
+			imageName := ""
+			imageVersion := ""
+			newNameSplit := strings.Split(version.Name, ":")
+			if len(newNameSplit) == 2 {
+				//log.Printf("[DEBUG] Found name %#v", newNameSplit)
 
-	//log.Printf("[INFO] Img found (%s): %#v", tagFound, img)
-	//log.Printf("[INFO] Img found to be downloaded by client: %s", tagFound)
+				findVersionSplit := strings.Split(newNameSplit[1], "_")
+				//log.Printf("[DEBUG] Found another split %#v", findVersionSplit)
+				if len(findVersionSplit) == 2 {
+					imageVersion = findVersionSplit[len(findVersionSplit)-1]
+					imageName = findVersionSplit[0]
+				} else if len(findVersionSplit) >= 2 {
+					imageVersion = findVersionSplit[len(findVersionSplit)-1]
+					imageName = strings.Join(findVersionSplit[0:len(findVersionSplit)-1], "_")
+				} else {
+					log.Printf("[DEBUG] Couldn't parse appname & version for %#v", findVersionSplit)
+				}
+			}
 
-	newClient, err := newdockerclient.NewClientFromEnv()
+			if len(imageName) > 0 && len(imageVersion) > 0 {
+				foundApp := shuffle.WorkflowApp{}
+				foundSpecID := ""
+				imageName = strings.ToLower(imageName)
+				imageVersion = strings.ToLower(imageVersion)
+				log.Printf("[DEBUG] Docker Looking for appname %s with version %s", imageName, imageVersion)
+
+				for _, app := range workflowapps {
+					if strings.ToLower(strings.Replace(app.Name, " ", "_", -1)) == imageName {
+						if app.Generated {
+							selected, versionErr := shuffle.GetOpenAPIAppVersion(ctx, app, imageVersion)
+							if versionErr != nil {
+								continue
+							}
+							log.Printf("[DEBUG] Found matching app %s:%s - %s", imageName, imageVersion, app.ID)
+							foundApp = selected
+							foundSpecID = app.ID
+							if imageVersion != app.AppVersion {
+								foundSpecID = shuffle.OpenAPIAppVersionID(app.ID, imageVersion)
+							}
+							break
+						} else {
+							log.Printf("[WARNING] Trying to rebuild app that isn't generated - not allowed. Looking further.")
+						}
+
+						//break
+					}
+				}
+
+				if len(foundApp.ID) > 0 {
+					openApiApp, err := shuffle.GetOpenApiDatastore(ctx, foundSpecID)
+					if err != nil {
+						log.Printf("[ERROR] Failed getting OpenAPI app %s to database: %s", foundApp.ID, err)
+					} else {
+						log.Printf("[DEBUG] Found OpenAPI app for %s as generated - now building!", version.Name)
+						user := shuffle.User{}
+
+						rebuild := httptest.NewRecorder()
+						buildSwaggerApp(rebuild, []byte(openApiApp.Body), user, false, foundApp)
+						if rebuild.Code != http.StatusOK {
+							resp.WriteHeader(rebuild.Code)
+							resp.Write(rebuild.Body.Bytes())
+							return
+						}
+						tagFound = openAPIBuiltImageTag(foundApp)
+					}
+				}
+			}
+		} else {
+			http.Error(resp, "Couldn't look up app to rebuild image", http.StatusBadGateway)
+			return
+		}
+	}
+	if tagFound == "" {
+		http.Error(resp, "Couldn't find the requested app image", http.StatusNotFound)
+		return
+	}
+	archive, err := dockercli.ImageSave(ctx, []string{tagFound})
 	if err != nil {
-		log.Printf("[ERROR] Failed setting up docker env: %#v", newClient)
-		resp.WriteHeader(401)
-		resp.Write([]byte(fmt.Sprintf(`{"success": false, "message": "Couldn't make docker client"}`)))
+		http.Error(resp, "Couldn't export app image", http.StatusBadGateway)
 		return
 	}
-
-	////https://github.com/fsouza/go-dockerclient/issues/600
-	//defer fileReader.Close()
-	opts := newdockerclient.ExportImageOptions{
-		Name:         tagFound,
-		OutputStream: resp,
+	defer archive.Close()
+	resp.Header().Set("Content-Type", "application/x-tar")
+	if _, err := io.Copy(resp, archive); err != nil {
+		log.Printf("[WARNING] Image transfer interrupted for %s: %s", tagFound, err)
+		panic(http.ErrAbortHandler) // Never append JSON or a successful EOF to a partial tar.
 	}
-
-	if err := newClient.ExportImage(opts); err != nil {
-		log.Printf("[ERROR] FAILED to save image to file: %s", err)
-		resp.WriteHeader(401)
-		resp.Write([]byte(fmt.Sprintf(`{"success": false, "message": "Couldn't export image"}`)))
-		return
-	}
-
-	//resp.WriteHeader(200)
 }
 
 // Downloads and activates an app from shuffler.io if possible
@@ -1131,7 +1108,12 @@ func activateWorkflowAppDocker(resp http.ResponseWriter, request *http.Request) 
 		return
 	}
 
-	// Check the app.. hmm
+	// Installed Python apps already have an image and do not have an OpenAPI document.
+	if app.Downloaded && !app.Generated && app.ID != "" && strings.HasSuffix(request.URL.Path, "/activate") {
+		shuffle.ActivateWorkflowApp(resp, request)
+		return
+	}
+
 	openApiApp, err := shuffle.GetOpenApiDatastore(ctx, app.ID)
 	if err != nil {
 		log.Printf("[WARNING] Error getting app %s (openapi config): %s", app.ID, err)
