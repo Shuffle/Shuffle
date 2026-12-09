@@ -227,7 +227,7 @@ const ClassicCodeEditor = (props) => {
 	})
 	const [executing, setExecuting] = useState(false)
 	const [fullScreenModeEnabled, setFullScreenModeEnabled] = useState(fullScreenMode === true || fullScreenMode === "true" || localStorage.getItem("codeEditorFullScreen") === "true")
-	const [showSwitchHint, setShowSwitchHint] = useState(onSwitchExperience !== undefined && !(fullScreenMode && fullScreenModeEnabled) && getCodeEditorSettings().switchHintSeen !== true)
+	const [showSwitchHint, setShowSwitchHint] = useState(onSwitchExperience !== undefined && !(fullScreenMode && fullScreenModeEnabled))
 	const [switchHovered, setSwitchHovered] = useState(false)
 
 	useEffect(() => {
@@ -235,7 +235,6 @@ const ClassicCodeEditor = (props) => {
 			return
 		}
 
-		setCodeEditorSetting("switchHintSeen", true)
 		const timeout = setTimeout(() => setShowSwitchHint(false), 8000)
 		return () => clearTimeout(timeout)
 	}, [showSwitchHint])
@@ -2175,6 +2174,7 @@ const ClassicCodeEditor = (props) => {
 												onClose={() => {
 													setAnchorEl(null);
 												}}
+												sx={{ zIndex: 1400, }}
 												MenuListProps={{
 													'aria-labelledby': 'basic-button',
 												}}
@@ -2233,6 +2233,7 @@ const ClassicCodeEditor = (props) => {
 												onClose={() => {
 													setAnchorEl3(null);
 												}}
+												sx={{ zIndex: 1400, }}
 												MenuListProps={{
 													'aria-labelledby': 'basic-button',
 												}}
@@ -2283,6 +2284,7 @@ const ClassicCodeEditor = (props) => {
 													handleMenuClose();
 												}}
 												open={!!menuPosition}
+												sx={{ zIndex: 1400, }}
 												style={{
 													color: "white",
 													marginTop: 2,
@@ -2379,6 +2381,7 @@ const ClassicCodeEditor = (props) => {
 																</div>
 															}
 															parentMenuOpen={!!menuPosition}
+															MenuProps={{ sx: { zIndex: 15001 } }}
 															style={{
 																color: "white",
 																minWidth: 250,
@@ -2393,7 +2396,7 @@ const ClassicCodeEditor = (props) => {
 																handleItemClick([innerdata]);
 															}}
 														>
-															<Paper style={{ minHeight: 550, maxHeight: 550, minWidth: 275, maxWidth: 275, position: "fixed", left: menuPosition1.left - 270, padding: "10px 0px 10px 10px", overflow: "hidden", overflowY: "auto", border: "1px solid rgba(255,255,255,0.3)", }}>
+															<Paper style={{ minHeight: 550, maxHeight: 550, minWidth: 275, maxWidth: 275, position: "fixed", left: menuPosition1.left - 270, padding: "10px 0px 10px 10px", overflow: "hidden", overflowY: "auto", border: "1px solid rgba(255,255,255,0.3)", pointerEvents: "auto", zIndex: 1500, }}>
 																<MenuItem
 																	key={innerdata.name}
 																	style={{

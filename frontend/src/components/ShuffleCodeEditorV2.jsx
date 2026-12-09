@@ -610,6 +610,7 @@ const FieldSwitcher = ({ anchorEl, onClose, actions, branches, startId, currentA
 			onClose={onClose}
 			anchorOrigin={{ vertical: "bottom", horizontal: "left", }}
 			transformOrigin={{ vertical: "top", horizontal: "left", }}
+			sx={{ zIndex: 1500, }}
 			PaperProps={{
 				sx: {
 					mt: 0.75,
@@ -1137,7 +1138,7 @@ const ShuffleCodeEditorV2 = (props) => {
 	}
 
 	const editorMode = isWorkflowEditor ? "yaml" : selectedAction === undefined ? "json" : selectedAction.name === "execute_python" ? "python" : selectedAction.name === "execute_bash" ? "bash" : "json"
-	const zIndex = activeDialog === "codeeditor" ? 1310 : 1100
+	const zIndex = activeDialog === "codeeditor" ? 1400 : 1310
 
 	if (fullScreenMode && fullScreenModeEnabled === true) {
 		return (

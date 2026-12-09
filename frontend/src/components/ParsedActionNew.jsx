@@ -697,6 +697,7 @@ const ParsedAction = (props) => {
 							}
 						} else {
 							toast("Couldn't find action " + selectedAction.name);
+							return;
 						}
 						selectedAction.errors = [];
 						selectedAction.is_valid = true;
@@ -5809,7 +5810,7 @@ const ParsedAction = (props) => {
 																handleItemClick([innerdata]);
 															}}
 														>
-															<Paper style={{ minHeight: 500, maxHeight: 500, minWidth: 275, maxWidth: 275, position: "fixed", top: menuPosition1.top - 200, left: menuPosition1.left - 450, padding: "10px 0px 10px 10px", overflow: "hidden", overflowY: "auto", border: "1px solid rgba(255,255,255,0.3)", }}>
+															<Paper style={{ minHeight: 500, maxHeight: 500, minWidth: 275, maxWidth: 275, position: "fixed", top: menuPosition1.top - 200, left: menuPosition1.left - 450, padding: "10px 0px 10px 10px", overflow: "hidden", overflowY: "auto", border: "1px solid rgba(255,255,255,0.3)", pointerEvents: "auto", zIndex: 1500, }}>
 																<MenuItem
 																	key={innerdata.name}
 																	style={{

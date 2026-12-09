@@ -52,6 +52,7 @@ import { toast } from "react-toastify";
 import { Context, isCloud } from "../context/ContextApi.jsx";
 import Licensed from "./Licensed.jsx";
 import { fetchMonthlyAppRunUsage } from "./Navbar.jsx";
+import "./FilterCSS.css";
 
 const ShuffleLogo = "/images/Shuffle_logo.png";
 const detectionIcon = "/icons/detection.svg";

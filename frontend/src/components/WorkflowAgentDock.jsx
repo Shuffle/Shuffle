@@ -166,7 +166,7 @@ export const WorkflowDockTabs = ({ dock, theme, labels, onClose }) => {
           }
         }}
         sx={{
-          position: "fixed", top: "50%", transform: "translateY(-50%)", right: dockHidden ? 0 : dockWidth, zIndex: 1303,
+          position: "fixed", top: "50%", transform: "translateY(-50%)", right: dockHidden ? 0 : dockWidth, zIndex: 1050,
           width: dockHidden ? 32 : 24, height: 48, display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer",
           backgroundColor: toggleColor,
           border: theme.palette.defaultBorder,

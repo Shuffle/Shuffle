@@ -46,7 +46,7 @@ export const isCloud = (() => {
     return true
   }
 
-  if (hostname.startsWith("shuffler-pr-previews--") && hostname.endsWith(".web.app")) {
+  if (/^shuffler-pr-previews(-au)?--/.test(hostname) && hostname.endsWith(".web.app")) {
     return true
   }
 
