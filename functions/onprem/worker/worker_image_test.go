@@ -130,3 +130,52 @@ func TestHasAvailableSwarmService(t *testing.T) {
 		t.Fatal("did not expect a service without a published app port to be available")
 	}
 }
+
+func TestSwarmServicePublishedPort(t *testing.T) {
+	tests := []struct {
+		name     string
+		service  swarm.Service
+		expected int
+	}{
+		{
+			name: "named app port",
+			service: swarm.Service{Spec: swarm.ServiceSpec{EndpointSpec: &swarm.EndpointSpec{Ports: []swarm.PortConfig{
+				{Name: "app-port", PublishedPort: 33334, TargetPort: 33334},
+			}}}},
+			expected: 33334,
+		},
+		{
+			name: "unnamed spec port published by the running service",
+			service: swarm.Service{
+				Spec: swarm.ServiceSpec{EndpointSpec: &swarm.EndpointSpec{Ports: []swarm.PortConfig{
+					{PublishedPort: 33335, TargetPort: 33335},
+				}}},
+				Endpoint: swarm.Endpoint{Ports: []swarm.PortConfig{
+					{PublishedPort: 33335, TargetPort: 33335},
+				}},
+			},
+			expected: 33335,
+		},
+		{
+			name: "no endpoint spec",
+			service: swarm.Service{Endpoint: swarm.Endpoint{Ports: []swarm.PortConfig{
+				{PublishedPort: 33336, TargetPort: 33336},
+			}}},
+			expected: 33336,
+		},
+		{
+			name:     "no published port",
+			service:  swarm.Service{},
+			expected: -1,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			actual := swarmServicePublishedPort(test.service)
+			if actual != test.expected {
+				t.Fatalf("expected %d, got %d", test.expected, actual)
+			}
+		})
+	}
+}

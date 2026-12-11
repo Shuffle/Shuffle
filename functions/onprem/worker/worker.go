@@ -4081,6 +4081,8 @@ func findAppInfo(image, name string, redeploy bool) (int, error) {
 		portMappings = make(map[string]int)
 	}
 
+	serviceFound := false
+
 	//Filters:
 	if exposedPort == -1 || redeploy {
 		// dockercli, err := dockerclient.NewEnvClient()
@@ -4123,25 +4125,27 @@ func findAppInfo(image, name string, redeploy bool) (int, error) {
 		for _, service := range services {
 			//log.Printf("[INFO] Service: %#v. Ports: %#v", service.Spec.Annotations.Name, service.Spec.EndpointSpec)
 
-			for _, endpoint := range service.Spec.EndpointSpec.Ports {
-				if !strings.Contains(endpoint.Name, "port") {
-					continue
-				}
+			if service.Spec.EndpointSpec != nil {
+				for _, endpoint := range service.Spec.EndpointSpec.Ports {
+					if !strings.Contains(endpoint.Name, "port") {
+						continue
+					}
 
-				// This seems to have concurrency issues
-				portMappings[service.Spec.Annotations.Name] = int(endpoint.PublishedPort)
-				if int(endpoint.PublishedPort) > highest {
-					highest = int(endpoint.PublishedPort)
-				}
-
-				if service.Spec.Annotations.Name == name || service.Spec.Annotations.Name == strings.Replace(name, ".", "-", -1) {
-					exposedPort = int(endpoint.PublishedPort)
-					//break
+					// This seems to have concurrency issues
+					portMappings[service.Spec.Annotations.Name] = int(endpoint.PublishedPort)
+					if int(endpoint.PublishedPort) > highest {
+						highest = int(endpoint.PublishedPort)
+					}
 				}
 			}
 
 			if service.Spec.Annotations.Name != name && service.Spec.Annotations.Name != strings.Replace(name, ".", "-", -1) {
 				continue
+			}
+
+			serviceFound = true
+			if publishedPort := swarmServicePublishedPort(service); publishedPort > 0 {
+				exposedPort = publishedPort
 			}
 
 			if redeploy {
@@ -4206,6 +4210,9 @@ func findAppInfo(image, name string, redeploy bool) (int, error) {
 
 	if exposedPort >= 0 {
 		//log.Printf("[INFO] Found service %s on port %d - no need to deploy another", name, exposedPort)
+	} else if serviceFound {
+		// Creating another service with the same name always fails with AlreadyExists
+		return -1, fmt.Errorf("service %s already exists but has no published port", name)
 	} else {
 		// dockercli, err := dockerclient.NewEnvClient()
 		dockercli, _, err := shuffle.GetDockerClient()
@@ -4248,6 +4255,25 @@ func swarmServiceAvailable(name string) bool {
 		return false
 	}
 	return hasAvailableSwarmService(services, name)
+}
+
+// Prefers the named app port, then any port published by the running service
+func swarmServicePublishedPort(service swarm.Service) int {
+	if service.Spec.EndpointSpec != nil {
+		for _, endpoint := range service.Spec.EndpointSpec.Ports {
+			if strings.Contains(endpoint.Name, "port") && endpoint.PublishedPort > 0 {
+				return int(endpoint.PublishedPort)
+			}
+		}
+	}
+
+	for _, endpoint := range service.Endpoint.Ports {
+		if endpoint.PublishedPort > 0 {
+			return int(endpoint.PublishedPort)
+		}
+	}
+
+	return -1
 }
 
 func hasAvailableSwarmService(services []swarm.Service, name string) bool {
